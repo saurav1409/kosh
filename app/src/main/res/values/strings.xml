@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Kosh</string>
+    <string name="notif_listener_label">Kosh — read bank alerts from e-mail and apps</string>
+    <string name="widget_networth">NET WORTH</string>
+    <string name="widget_today">SPENT TODAY</string>
+    <string name="widget_month">THIS MONTH</string>
+    <string name="widget_description">Net worth and spending at a glance</string>
+    <string name="widget_balance">CASH &amp; BANK</string>
+    <string name="widget_budget">BUDGET THIS MONTH</string>
+    <string name="widget_budget_description">Balance and budget status</string>
+    <string name="widget_add">+ Add</string>
+    <string name="widget_budget_label">Kosh budget</string>
+    <string name="shortcut_add">Add</string>
+    <string name="shortcut_add_long">Add a transaction</string>
+</resources>
