@@ -290,7 +290,7 @@ private fun KoshRoot(addRequest: Int, vm: MainVM = viewModel()) {
                     filter = TxnFilter(categories = setOf(category), from = month.atDay(1), to = month.atEndOfMonth())
                     tab = 1
                 }
-                else -> WealthScreen(data, pad, { overlay = "account:$it" }, { overlay = "investments" }, { overlay = "person:$it" }, vm::run)
+                else -> WealthScreen(data, pad, { overlay = "account:$it" }, { overlay = "investments" }, { overlay = "person:$it" }, { adding = true; lendingStart = true }, vm::run)
             }
         }
         }

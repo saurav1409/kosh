@@ -35,6 +35,8 @@ fun WealthScreen(
     data: AppData, pad: PaddingValues, onAccount: (Long) -> Unit, onInvestments: () -> Unit,
     /** Opens one person's balance and their history of lending and borrowing. */
     onPerson: (Long) -> Unit,
+    /** Opens the transaction form set to lending or borrowing, with a new person. */
+    onLend: () -> Unit,
     run: (suspend Repo.() -> Unit) -> Unit,
 ) {
     var editing by remember { mutableStateOf<Editing?>(null) }
@@ -173,7 +175,8 @@ fun WealthScreen(
             }
         }
 
-        item { SectionHeader("Lent & borrowed", "+ Add") { editing = Editing.Per(null) } }
+        // Recorded as a transaction, so the money leaves (or reaches) one of your accounts.
+        item { SectionHeader("Lent & borrowed", "+ Add", onLend) }
         item {
             Group(data.people.isEmpty(), "Money friends and family owe you, or that you owe them.") {
                 data.people.forEachIndexed { i, p ->
@@ -277,24 +280,34 @@ internal fun AccountSheet(a: Account?, card: Boolean, data: AppData, close: () -
 }
 
 @Composable
+/**
+ * Renames a person and sets their starting balance: what was owed before anything was recorded here.
+ * Money that actually changes hands is entered as a transaction instead, so it moves an account's balance
+ * too. [linked] is no longer used for the stored amount, which is exactly the starting balance.
+ */
 internal fun PersonSheet(p: Person?, linked: Double, close: () -> Unit, run: (suspend Repo.() -> Unit) -> Unit) {
+    // The starting balance is what is stored; transactions are added on top when shown.
+    val start = p?.let { it.amount - linked } ?: 0.0
     var name by remember { mutableStateOf(p?.name ?: "") }
-    var theyOwe by remember { mutableStateOf((p?.amount ?: 1.0) >= 0) }
-    var amount by remember { mutableStateOf(p?.amount?.let { abs(it).editable() } ?: "") }
+    var theyOwe by remember { mutableStateOf(start >= 0) }
+    var amount by remember { mutableStateOf(abs(start).editable()) }
 
-    Sheet(if (p == null) "Lent or borrowed" else "Edit ${p.name}", close) {
+    Sheet(if (p == null) "New person" else "Edit ${p.name}", close) {
         Field("Person", name, { name = it })
+        Label("Starting balance (optional)")
+        Text(
+            "Only for money owed from before you started recording it here. It doesn't change any account. " +
+                "For money you give or get now, use \"I gave money\" / \"I got money\" so the account is updated too.",
+            color = K.dim, style = MaterialTheme.typography.bodySmall,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Chip("They owe me", theyOwe, { theyOwe = true })
-            Chip("I owe them", !theyOwe, { theyOwe = false })
+            Chip("They owed me", theyOwe, { theyOwe = true })
+            Chip("I owed them", !theyOwe, { theyOwe = false })
         }
         Field("Amount", amount, { amount = it }, number = true, prefix = "₹")
-        PrimaryButton("Save", enabled = name.isNotBlank() && (amount.toDoubleOrNull() ?: 0.0) > 0, onClick = {
-            val v = amount.toDouble()
-            val saved = (p ?: Person(name = "", amount = 0.0)).copy(
-                // What is stored excludes money moved through linked transactions, which is added back when shown.
-                name = name.trim(), amount = (if (theyOwe) v else -v) - linked,
-            )
+        PrimaryButton("Save", enabled = name.isNotBlank(), onClick = {
+            val v = amount.toDoubleOrNull() ?: 0.0
+            val saved = (p ?: Person(name = "", amount = 0.0)).copy(name = name.trim(), amount = if (theyOwe) v else -v)
             run { dao.put(saved) }
             close()
         })

@@ -54,7 +54,8 @@ import java.time.ZoneOffset
  * a person to add first when the money was lent to or borrowed from someone not listed yet (the saved
  * transaction is then to be linked to that new person).
  *
- * [startLending] opens the form already set to "Lent / Borrowed" (from the Review inbox, for example).
+ * [startLending] opens the form already set to "Lent / Borrowed" (from the Review inbox, for example);
+ * with no [initial] it also starts on adding a new person.
  */
 @Composable
 fun TxnSheet(
@@ -98,7 +99,7 @@ fun TxnSheet(
         )
     }
     // Lending to or borrowing from someone not added yet: their name, typed here.
-    var addingPerson by remember { mutableStateOf(data.people.isEmpty()) }
+    var addingPerson by remember { mutableStateOf(data.people.isEmpty() || (startLending && initial == null)) }
     var newPersonName by remember { mutableStateOf("") }
     var photo by remember { mutableStateOf(initial?.photo) }
     var repeat by remember { mutableStateOf(false) }
@@ -120,7 +121,9 @@ fun TxnSheet(
     val lending = type == TxnType.TRANSFER && link == 1
     val newName = newPersonName.trim()
     val personName = if (addingPerson) newName else person?.name
-    val valid = value > 0 && when {
+    // Lending and borrowing always move money in or out of one of your accounts, so one must be picked.
+    val needsAccount = lending && data.accounts.isNotEmpty()
+    val valid = value > 0 && (!needsAccount || data.accountMap.containsKey(accountId)) && when {
         type != TxnType.TRANSFER -> chosen != null
         link == 1 -> if (addingPerson) newName.isNotEmpty() else person != null
         link == 2 -> holding != null
@@ -237,6 +240,12 @@ fun TxnSheet(
             }
         }
 
+        if (lending && data.accounts.isEmpty()) {
+            Text(
+                "Add an account (or Cash) under Wealth so lending and borrowing change its balance.",
+                color = K.dim, style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (data.accounts.isNotEmpty()) {
             Label(
                 when {
@@ -246,7 +255,17 @@ fun TxnSheet(
                 }
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                data.accounts.forEach { a -> Chip(a.name, accountId == a.id, { accountId = if (accountId == a.id) null else a.id }) }
+                data.accounts.forEach { a ->
+                    // For lending one account must stay picked, so tapping it again does not clear it.
+                    Chip(a.name, accountId == a.id, { accountId = if (accountId == a.id && !needsAccount) null else a.id })
+                }
+            }
+            if (needsAccount && !data.accountMap.containsKey(accountId)) {
+                Text(
+                    if (outward) "Pick the account the money left from (Cash if you paid in cash)."
+                    else "Pick the account the money went into (Cash if you got cash).",
+                    color = K.neg, style = MaterialTheme.typography.bodySmall,
+                )
             }
             if (type == TxnType.TRANSFER && !linked) {
                 Label("To")
