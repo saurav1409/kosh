@@ -24,6 +24,11 @@ object Dedup {
     private const val MINUTE = 60_000L
     const val SAME_TEXT_WINDOW = 10 * MINUTE
     const val CROSS_CHANNEL_WINDOW = 30 * MINUTE
+    /**
+     * A bank's e-mail alert can arrive hours after its SMS. When both name the same account and came
+     * through different channels (SMS and a notification), they are matched this far apart.
+     */
+    const val LATE_ALERT_WINDOW = 12 * 60 * MINUTE
 
     private fun norm(s: String?): String? = s?.lowercase()?.replace(Regex("\\s+"), " ")?.trim()
 
@@ -65,13 +70,16 @@ object Dedup {
         // Two alerts that each quote a reference number, and the numbers differ, are two payments.
         fun refFits(t: Txn) = p.refNo == null || t.refNo == null || t.refNo == p.refNo
 
-        // 2. Another channel reporting the same payment minutes apart: SMS + app notification, SMS + e-mail
-        //    notification, or two different apps notifying. Each transaction takes one such second alert,
-        //    so two real payments of the same amount stay two transactions.
+        // 2. Another channel reporting the same payment: SMS + app notification, SMS + e-mail notification, or
+        //    two different apps notifying. Usually minutes apart; an e-mail can lag by hours, so an SMS and a
+        //    notification for the same account may be further apart. Each transaction takes one such second
+        //    alert, and the closest in time is chosen, so two real payments of the same amount stay two.
+        fun sameAccount(t: Txn) = accountId != null && (t.accountId == accountId || t.toAccountId == accountId)
+        fun window(t: Txn) = if (sameAccount(t) && t.source != source) LATE_ALERT_WINDOW else CROSS_CHANNEL_WINDOW
         val captured = sameAmount.filter { t ->
             (t.source == Source.SMS || t.source == Source.NOTIFICATION) &&
                 !(t.source == Source.SMS && source == Source.SMS) &&
-                t.altText == null && abs(t.timestamp - ts) <= CROSS_CHANNEL_WINDOW &&
+                t.altText == null && abs(t.timestamp - ts) <= window(t) &&
                 directionFits(t) && accountFits(t) && refFits(t)
         }.minByOrNull { abs(it.timestamp - ts) }
         if (captured != null) return Result.Absorb(captured, asSecondAlert = true)
@@ -139,6 +147,24 @@ object Dedup {
                 !(entry.type == TxnType.TRANSFER && c.type == TxnType.INCOME && c.accountId == entry.accountId) &&
                 setOfNotNull(c.accountId, c.toAccountId).let { theirs -> theirs.isEmpty() || mine.isEmpty() || theirs.any { it in mine } }
         }.minByOrNull { abs(it.timestamp - entry.timestamp) }
+    }
+
+    /**
+     * Other captured alerts that may be this same payment reported again but were not joined automatically
+     * (arrived too far apart, or the account was not known): same amount and direction, within [days] days,
+     * neither already carrying a second alert, and not pointing at two different accounts. Closest first.
+     */
+    fun repeats(t: Txn, all: List<Txn>, days: Int = 3): List<Txn> {
+        val span = days * 24 * 60 * MINUTE
+        fun captured(x: Txn) = (x.source == Source.SMS || x.source == Source.NOTIFICATION) && x.rawText != null
+        if (!captured(t) || t.altText != null) return emptyList()
+        val mine = setOfNotNull(t.accountId, t.toAccountId)
+        return all.filter { o ->
+            o.id != t.id && captured(o) && o.altText == null && o.type == t.type &&
+                abs(o.amount - t.amount) < 0.01 && abs(o.timestamp - t.timestamp) <= span &&
+                (t.refNo == null || o.refNo == null || t.refNo == o.refNo) &&
+                setOfNotNull(o.accountId, o.toAccountId).let { theirs -> theirs.isEmpty() || mine.isEmpty() || theirs.any { it in mine } }
+        }.sortedBy { abs(it.timestamp - t.timestamp) }.take(3)
     }
 
     /**

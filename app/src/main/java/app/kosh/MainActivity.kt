@@ -222,6 +222,10 @@ private fun KoshRoot(addRequest: Int, vm: MainVM = viewModel()) {
                     vm.run { mergeInto(captured, entry) }
                     vm.messages.tryEmit("Matched to ${entry.note.ifBlank { entry.category }}")
                 },
+                onJoin = { a, b ->
+                    vm.run { joinAlerts(a, b) }
+                    vm.messages.tryEmit("Joined: kept as one transaction")
+                },
                 onAddMissed = { m ->
                     fromMissed = m
                     val income = Regex("credited|received|deposited|refund", RegexOption.IGNORE_CASE).containsMatchIn(m.body)
@@ -302,6 +306,11 @@ private fun KoshRoot(addRequest: Int, vm: MainVM = viewModel()) {
             initial = previous,
             data = data,
             startLending = lendingStart,
+            onJoin = { a, b ->
+                vm.run { joinAlerts(a, b) }
+                vm.messages.tryEmit("Joined: kept as one transaction")
+                adding = false; editing = null; fromMissed = null; lendingStart = false
+            },
             onSave = { txn, repeat, newPerson ->
                 val missed = fromMissed
                 vm.run {

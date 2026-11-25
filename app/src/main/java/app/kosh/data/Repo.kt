@@ -321,6 +321,28 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
         dao.delete(captured)
     }
 
+    /**
+     * Two captured alerts turned out to be one payment. The one already confirmed (so its category and
+     * note are the user's) is kept, else the earlier; it takes the earlier time, since that is closest to
+     * when the money moved, and the other alert is attached to it as its second alert and removed.
+     */
+    suspend fun joinAlerts(a: Txn, b: Txn) = db.withTransaction {
+        val (keep, drop) = when {
+            a.reviewed != b.reviewed -> if (a.reviewed) a to b else b to a
+            a.timestamp <= b.timestamp -> a to b
+            else -> b to a
+        }
+        dao.put(
+            keep.copy(
+                timestamp = minOf(keep.timestamp, drop.timestamp),
+                altText = drop.rawText, refNo = keep.refNo ?: drop.refNo,
+                accountId = keep.accountId ?: drop.accountId, toAccountId = keep.toAccountId ?: drop.toAccountId,
+                photo = keep.photo ?: drop.photo, tags = keep.tags ?: drop.tags,
+            )
+        )
+        dao.delete(drop)
+    }
+
     /** Deletes a transaction along with its proof picture. */
     suspend fun deleteTxn(t: Txn) {
         dao.delete(t)

@@ -31,6 +31,17 @@ import app.kosh.data.Txn
 import app.kosh.data.TxnType
 import app.kosh.data.date
 
+/** "2 h earlier", "40 min later": how far apart two alerts arrived. */
+private fun apart(ms: Long): String {
+    val m = kotlin.math.abs(ms) / 60_000
+    val span = when {
+        m < 60 -> "$m min"
+        m < 48 * 60 -> "${m / 60} h"
+        else -> "${m / (24 * 60)} days"
+    }
+    return span + if (ms < 0) " earlier" else " later"
+}
+
 /** Inbox of auto-captured transactions: confirm, fix the category in one tap, edit, or discard. */
 @Composable
 fun ReviewScreen(
@@ -44,6 +55,8 @@ fun ReviewScreen(
     onLend: (Txn) -> Unit,
     onDelete: (Txn) -> Unit,
     onMatch: (Txn, Txn) -> Unit,
+    /** Two captured alerts are the same payment: keep one transaction. */
+    onJoin: (Txn, Txn) -> Unit,
     onAddMissed: (MissedAlert) -> Unit,
     onDismissMissed: (MissedAlert) -> Unit,
     onDismissAllMissed: () -> Unit,
@@ -101,6 +114,18 @@ fun ReviewScreen(
                         Spacer(Modifier.height(8.dp))
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             same.forEach { e -> Chip("🔗  ${e.title()} · ${dayLabel(e.date())}", false, { onMatch(t, e) }) }
+                        }
+                    }
+                    val repeats = remember(t, data.txns) { Dedup.repeats(t, data.txns) }
+                    if (repeats.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Label("Same payment alerted twice? Tap the other alert to join them")
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            repeats.forEach { e ->
+                                val via = if (e.source == Source.SMS) "SMS" else "alert"
+                                Chip("🔗  ${e.title()} · $via ${apart(e.timestamp - t.timestamp)}", false, { onJoin(t, e) })
+                            }
                         }
                     }
                     if (t.type != TxnType.TRANSFER) {

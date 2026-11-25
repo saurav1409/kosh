@@ -47,6 +47,32 @@ class DedupTest {
         assertTrue(r is Dedup.Result.Absorb)
     }
 
+    /** Bank e-mails can come hours after the SMS; the same account through another channel is still one payment. */
+    @Test fun lateEmailForTheSameAccountIsOnePayment() {
+        val mail = "HDFC Bank InstaAlerts. Rs.349.00 has been debited from account 4821 to VPA swiggy@icici"
+        val r = check(alert(), noon + 5 * 60 * min, Source.NOTIFICATION, mail, listOf(txn(Source.SMS, raw = sms)))
+        assertTrue(r is Dedup.Result.Absorb && r.asSecondAlert)
+    }
+
+    @Test fun lateAlertWithoutAKnownAccountStaysSeparate() {
+        val mail = "Rs.349.00 has been debited to VPA swiggy@icici"
+        assertEquals(Dedup.Result.New, check(alert(), noon + 5 * 60 * min, Source.NOTIFICATION, mail, listOf(txn(Source.SMS, raw = sms)), account = null))
+    }
+
+    @Test fun twoSmsHoursApartAreTwoPayments() {
+        val again = "Sent Rs.349.00 From HDFC Bank A/C *4821 To SWIGGY On 15/11/26"
+        assertEquals(Dedup.Result.New, check(alert(), noon + 5 * 60 * min, Source.SMS, again, listOf(txn(Source.SMS, raw = sms))))
+    }
+
+    @Test fun repeatsFindsTheSamePaymentCapturedTwice() {
+        val first = txn(Source.SMS, raw = sms).copy(id = 1)
+        val second = txn(Source.NOTIFICATION, at = noon + 20 * 60 * min, raw = push).copy(id = 2)
+        val other = txn(Source.SMS, raw = sms, type = TxnType.INCOME).copy(id = 3)
+        assertEquals(listOf(first), Dedup.repeats(second, listOf(first, second, other)))
+        // Already joined to another alert: nothing to offer.
+        assertTrue(Dedup.repeats(second, listOf(first.copy(altText = push), second)).isEmpty())
+    }
+
     @Test fun repostedNotificationIsDropped() {
         assertEquals(Dedup.Result.Duplicate, check(alert(), noon + 3 * min, Source.NOTIFICATION, push, listOf(txn(Source.NOTIFICATION, raw = push))))
         // …also once it has been attached to the SMS as the second alert, and with different spacing.
@@ -71,7 +97,10 @@ class DedupTest {
     @Test fun otherAccountOrDirectionOrLaterIsNotTheSamePayment() {
         assertEquals(Dedup.Result.New, check(alert(), noon + 2 * min, Source.NOTIFICATION, push, listOf(txn(Source.SMS, raw = sms, account = 2))))
         assertEquals(Dedup.Result.New, check(alert(type = TxnType.INCOME), noon + 2 * min, Source.NOTIFICATION, push, listOf(txn(Source.SMS, raw = sms))))
-        assertEquals(Dedup.Result.New, check(alert(), noon + 45 * min, Source.NOTIFICATION, push, listOf(txn(Source.SMS, raw = sms))))
+        // Past the late-alert window (12 hours for the same account through another channel).
+        assertEquals(Dedup.Result.New, check(alert(), noon + 13 * 60 * min, Source.NOTIFICATION, push, listOf(txn(Source.SMS, raw = sms))))
+        // Two notifications for the same account are only joined when minutes apart.
+        assertEquals(Dedup.Result.New, check(alert(), noon + 45 * min, Source.NOTIFICATION, "Another alert Rs 349.00 debited A/c XX4821", listOf(txn(Source.NOTIFICATION, raw = push))))
     }
 
     @Test fun alertForAHandEnteredTransactionAttachesToIt() {

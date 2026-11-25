@@ -36,6 +36,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import app.kosh.data.AccountType
 import app.kosh.data.AppData
+import app.kosh.data.Dedup
+import app.kosh.data.date
 import app.kosh.data.Special
 import app.kosh.data.Txn
 import app.kosh.data.TxnType
@@ -65,6 +67,8 @@ fun TxnSheet(
     onDelete: (Txn) -> Unit,
     onDismiss: () -> Unit,
     startLending: Boolean = false,
+    /** Joins this captured alert with another one for the same payment (see [Dedup.repeats]). */
+    onJoin: (Txn, Txn) -> Unit = { _, _ -> },
 ) {
     // A draft that has never been saved (for example one started from an alert) counts as new.
     val isNew = initial == null || initial.id == 0L
@@ -291,6 +295,14 @@ fun TxnSheet(
             photo, { photo = it },
             hint = if (lending) "A photo of a signed note, a chat, or a payment screenshot, kept as proof." else null,
         )
+
+        val repeats = remember(initial, data.txns) { if (isNew || initial == null) emptyList() else Dedup.repeats(initial, data.txns) }
+        if (repeats.isNotEmpty()) {
+            Label("Possible repeat · tap to keep just one")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                repeats.forEach { e -> Chip("🔗  ${e.title()} · ${dayLabel(e.date())}", false, { onJoin(initial!!, e) }) }
+            }
+        }
 
         if (!initial?.rawText.isNullOrBlank()) {
             Label("Original alert")
