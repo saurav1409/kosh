@@ -35,6 +35,12 @@ object AlertParser {
     private val ACCOUNT = Regex(
         """\b(a/c|acct|account|ac|card|cc)(?![a-wyz])\.?\s*(?:no\.?|number|ending(?:\s+(?:with|in))?)?\s*[:\-]?\s*[x*.#]*\s*(\d{3,})""", I
     )
+    /** Masked digits straight after "credited to" / "debited from", with no "a/c" word: "credited to XXXX3954". */
+    private val OWN_MASKED = Regex(
+        """\b(?:credited|debited|deposited|withdrawn)\s+(?:to|from|in|into)\s+(?:your\s+)?[x*#]{2,}\s*(\d{3,})""", I
+    )
+    /** Words that mark the account named after them as the other party's, not the user's. */
+    private val OTHER_PARTY = Regex("""\b(sender|senders|sender's|remitter|beneficiary|payee|receiver|counterparty)\W*$""", I)
     private val REF = Regex(
         """(?:ref(?:erence)?(?:\s*no)?|refno|utr|rrn|txn\s*id|upi)[\s.:#\-]*(\d{8,})""", I
     )
@@ -111,7 +117,14 @@ object AlertParser {
             else -> TxnType.INCOME
         }
 
-        val last4 = ACCOUNT.find(text)?.groupValues?.get(2)?.takeLast(4)
+        // The user's own account: one named right after "credited to" / "debited from", else the first one
+        // mentioned that is not the sender's or beneficiary's ("Sender A/c XXXX9438").
+        val last4 = (
+            OWN_MASKED.find(text)?.groupValues?.get(1)
+                ?: ACCOUNT.findAll(text).firstOrNull { m ->
+                    !OTHER_PARTY.containsMatchIn(text.substring(maxOf(0, m.range.first - 25), m.range.first))
+                }?.groupValues?.get(2)
+            )?.takeLast(4)
         val refNo = REF.find(text)?.groupValues?.get(1)
         val balance = if (isCreditCard) null
         else balanceMatch?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()

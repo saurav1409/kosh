@@ -223,6 +223,20 @@ class RealMessagesTest {
         assertEquals("Canara", r.bank)
     }
 
+    /** The account credited is the one after "credited to", not the sender's account named later. */
+    @Test fun canaraNeftCreditIsToOwnAccountNotSenders() {
+        val r = p(canara, "An amount of INR 298.56 has been credited to XXXX1234 on 25/11/2026 towards NEFT by Sender Sovereign Gold Bonds Interest, IFSC RBIS0MBPA04, Sender A/c XXXX9876, RESERVE BANK OF INDIA, PAD MUM, UTR U000000011974108, Total Avail. Bal INR 10863.55- Canara Bank")
+        assertEquals(TxnType.INCOME, r.type)
+        assertEquals(298.56, r.amount, 0.001)
+        assertEquals("1234", r.last4)
+        assertEquals(10863.55, r.balance!!, 0.001)
+    }
+
+    @Test fun beneficiaryAccountIsNotMistakenForOwn() {
+        val r = p(canara, "Beneficiary A/c XXXX4321 credited. Your a/c XXXX1234 debited with INR 5,000.00 on 20/11/26 via IMPS. Bal INR 1,000.00-Canara Bank")
+        assertEquals("1234", r.last4)
+    }
+
     @Test fun canaraDrIsADebit() {
         val r = p(canara, "Dear Customer, Acct XXXX5678 Dr. INR 5,000.00 on 06/11/26 to ARJUN MEHTA; UPI: 654420080010; Bal INR 8,923.81.Not you?SMS BLOCKUPI to 9901771222-CanaraBank")
         assertEquals(TxnType.EXPENSE, r.type)
