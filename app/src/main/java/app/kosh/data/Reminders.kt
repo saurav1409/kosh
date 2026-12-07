@@ -68,15 +68,14 @@ object Reminders {
                 if (left == 0) today else date, left, notify = left == 0,
             )
         }
-        val thisMonth = YearMonth.from(today)
         for (r in data.recurring) {
-            val postedThisMonth = r.lastPosted == thisMonth.toString()
-            val date = if (postedThisMonth) dayIn(thisMonth.plusMonths(1), r.dayOfMonth) else nextOn(r.dayOfMonth, today)
+            if (r.paused) continue
+            val date = RecurringSchedule.nextDue(r, today)
             val left = days(date)
             val name = r.note.ifBlank { r.category }
             out += Reminder(
                 "recurring:${r.id}:$date", "🔁", name,
-                "${money(r.amount)} ${if (r.type == TxnType.INCOME) "expected" else "repeats monthly"}", date, left, notify = false,
+                "${money(r.amount)} ${if (r.type == TxnType.INCOME) "expected" else "repeats ${r.cadence.label.lowercase()}"}", date, left, notify = false,
             )
         }
         return out.filter { it.daysLeft in 0..withinDays }.sortedBy { it.daysLeft }

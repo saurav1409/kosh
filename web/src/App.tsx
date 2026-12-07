@@ -1,0 +1,1833 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
+import {
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  EyeOff,
+  Home,
+  LogOut,
+  Moon,
+  Pencil,
+  PieChart,
+  Plus,
+  Receipt,
+  Settings,
+  ShieldCheck,
+  Sun,
+  Trash2,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { auth, googleProvider } from './firebase';
+import { ActivityFilter, ActivityPage, EMPTY_ACTIVITY_FILTER } from './ActivityPage';
+import { CalendarPage } from './CalendarPage';
+import { InsightsPage } from './InsightsPage';
+import { OverviewPage } from './OverviewPage';
+import { SettingsPage } from './SettingsPage';
+import { VaultPage } from './VaultPage';
+import { saveMonthTxns, saveVaultItems, saveWorkspaceMeta, subscribeVault, subscribeWorkspaces } from './sync';
+import { parseVaultPayload, VaultItem } from './vaultTypes';
+import { VaultUnlock } from './VaultUnlock';
+import { isSealed, open as openVault, saltOf, sameSalt, VaultKey } from './vaultCrypto';
+
+/** Same transaction: by the sync id every device shares, or by row id for older records without one. */
+const sameTxn = (a: Txn, b: Txn) => (a.syncId && b.syncId ? a.syncId === b.syncId : a.id === b.id);
+import {
+  Account,
+  AccountType,
+  Category,
+  CHART_COLORS,
+  deriveWorkspace,
+  formatMoney,
+  formatMonthLabel,
+  formatShort,
+  HOLDING_KINDS,
+  Holding,
+  HoldingKind,
+  monthKeyOf,
+  shiftMonth,
+  Txn,
+  TxnType,
+  WorkspaceState,
+} from './types';
+
+type Page = 'overview' | 'activity' | 'calendar' | 'insights' | 'wealth' | 'vault' | 'settings';
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [theme, setTheme] = useState<'dark' | 'light'>(
+    () => (localStorage.getItem('kosh.web.theme') as 'dark' | 'light') || 'dark',
+  );
+  const [hidden, setHidden] = useState(false);
+  const [workspaces, setWorkspaces] = useState<Record<string, WorkspaceState>>({});
+  const [vaultItems, setVaultItems] = useState<VaultItem[]>([]);
+  const [vaultUpdatedAt, setVaultUpdatedAt] = useState<number>(0);
+  const [vaultPayload, setVaultPayload] = useState<string | null>(null);
+  const [vaultKey, setVaultKey] = useState<VaultKey | null>(null);
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [activeCode, setActiveCode] = useState<string>('INR');
+  const [page, setPage] = useState<Page>('overview');
+  const [month, setMonth] = useState<string>(() => monthKeyOf(Date.now()));
+  const [query, setQuery] = useState('');
+  const [typeFilter, setTypeFilter] = useState<'ALL' | TxnType>('ALL');
+  const [activityFilter, setActivityFilter] = useState<ActivityFilter>(EMPTY_ACTIVITY_FILTER);
+  const [editingTxn, setEditingTxn] = useState<Txn | { newDate?: string } | null>(null);
+  const [editingAccount, setEditingAccount] = useState<Account | 'new' | null>(null);
+  const [editingHolding, setEditingHolding] = useState<Holding | 'new' | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('kosh.web.theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthReady(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setWorkspaces({});
+      setVaultItems([]);
+      setVaultUpdatedAt(0);
+      setVaultPayload(null);
+      setVaultKey(null);
+      return;
+    }
+    const unsubWs = subscribeWorkspaces(user.uid, (next) => {
+      setWorkspaces(next);
+      setActiveCode((prev) => (next[prev] ? prev : Object.keys(next)[0] || 'INR'));
+    });
+    const unsubVault = subscribeVault(user.uid, (payload, updatedAt) => {
+      setVaultPayload(payload);
+      setVaultUpdatedAt(updatedAt);
+    });
+    return () => {
+      unsubWs();
+      unsubVault();
+    };
+  }, [user]);
+
+  // Opens the vault document with the key held in this tab. A vault sealed under a different passphrase
+  // (changed on the phone) asks for the passphrase again.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (!vaultPayload) {
+        setVaultItems([]);
+        setVaultOpen(!!vaultKey);
+        return;
+      }
+      if (!isSealed(vaultPayload)) {
+        // Unencrypted copy from an older app version: readable, and sealed on the next save.
+        try { setVaultItems(parseVaultPayload(vaultPayload)); } catch { setVaultItems([]); }
+        setVaultOpen(!!vaultKey);
+        return;
+      }
+      if (!vaultKey || !sameSalt(vaultKey.salt, saltOf(vaultPayload))) {
+        if (vaultKey) setVaultKey(null);
+        setVaultItems([]);
+        setVaultOpen(false);
+        return;
+      }
+      try {
+        const items = parseVaultPayload(await openVault(vaultPayload, vaultKey));
+        if (!cancelled) { setVaultItems(items); setVaultOpen(true); }
+      } catch {
+        if (!cancelled) { setVaultKey(null); setVaultItems([]); setVaultOpen(false); }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [vaultPayload, vaultKey]);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  };
+
+  if (!authReady) {
+    return (
+      <div className="auth-shell">
+        <div className="dim">Loading Kosh…</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen />;
+  }
+
+  const codes = Object.keys(workspaces);
+  const ws = workspaces[activeCode];
+
+  return (
+    <div className="layout">
+      <aside className="sidebar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '4px 6px' }}>
+          <div className="brand-dot">K</div>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>Kosh</div>
+            <div className="dim" style={{ fontSize: 12 }}>
+              Desktop Sync
+            </div>
+          </div>
+        </div>
+
+        {codes.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {codes.map((c) => {
+              const spec = workspaces[c].currency;
+              return (
+                <button
+                  key={c}
+                  className={`chip ${c === activeCode ? 'active' : ''}`}
+                  onClick={() => {
+                    setActiveCode(c);
+                    setActivityFilter(EMPTY_ACTIVITY_FILTER);
+                  }}
+                >
+                  {spec.symbol} {spec.code}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <nav style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: 1 }}>
+          <button className={`nav-btn ${page === 'overview' ? 'active' : ''}`} onClick={() => setPage('overview')}>
+            <Home size={18} /> Overview
+          </button>
+          <button className={`nav-btn ${page === 'activity' ? 'active' : ''}`} onClick={() => setPage('activity')}>
+            <Receipt size={18} /> Activity
+          </button>
+          <button className={`nav-btn ${page === 'calendar' ? 'active' : ''}`} onClick={() => setPage('calendar')}>
+            <CalendarDays size={18} /> Calendar
+          </button>
+          <button className={`nav-btn ${page === 'insights' ? 'active' : ''}`} onClick={() => setPage('insights')}>
+            <PieChart size={18} /> Insights
+          </button>
+          <button className={`nav-btn ${page === 'wealth' ? 'active' : ''}`} onClick={() => setPage('wealth')}>
+            <Wallet size={18} /> Wealth & Investments
+          </button>
+          <button className={`nav-btn ${page === 'vault' ? 'active' : ''}`} onClick={() => setPage('vault')}>
+            <ShieldCheck size={18} /> Secure Vault
+            {vaultItems.length > 0 && (
+              <span
+                style={{
+                  marginLeft: 'auto',
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  background: 'var(--surface-hi)',
+                  color: 'var(--dim)',
+                }}
+              >
+                {vaultItems.length}
+              </span>
+            )}
+          </button>
+          <button className={`nav-btn ${page === 'settings' ? 'active' : ''}`} onClick={() => setPage('settings')}>
+            <Settings size={18} /> Settings
+          </button>
+        </nav>
+
+        {ws && (
+          <button className="btn btn-primary" onClick={() => setEditingTxn({})}>
+            <Plus size={17} /> Add transaction
+          </button>
+        )}
+
+        <div className="divider" />
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              className="btn btn-ghost"
+              style={{ flex: 1, padding: '8px 10px' }}
+              onClick={() => setHidden((h) => !h)}
+              title="Toggle privacy mode"
+            >
+              {hidden ? <EyeOff size={16} /> : <Eye size={16} />}
+            </button>
+            <button
+              className="btn btn-ghost"
+              style={{ flex: 1, padding: '8px 10px' }}
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title="Toggle theme"
+            >
+              {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+          </div>
+          <div className="dim" style={{ fontSize: 12, padding: '0 4px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {user.email}
+          </div>
+          <button className="nav-btn" onClick={() => signOut(auth)}>
+            <LogOut size={16} /> Sign out
+          </button>
+        </div>
+      </aside>
+
+      <main className="main">
+        {page === 'vault' && (!vaultKey || !vaultOpen) ? (
+          <VaultUnlock payload={vaultPayload} onKey={setVaultKey} />
+        ) : page === 'vault' && vaultKey ? (
+          <VaultPage
+            items={vaultItems}
+            updatedAt={vaultUpdatedAt}
+            hidden={hidden}
+            onSaveAll={async (next, msg) => {
+              await saveVaultItems(user.uid, next, vaultKey);
+              if (msg) showToast(msg);
+            }}
+            onToast={showToast}
+          />
+        ) : !ws ? (
+          <div className="panel" style={{ maxWidth: 520, margin: '48px auto', textAlign: 'center', padding: 36 }}>
+            <h2 style={{ margin: '0 0 10px' }}>Waiting for your phone to sync</h2>
+            <p className="dim" style={{ lineHeight: 1.6 }}>
+              Open <strong>Kosh</strong> on your phone → <strong>Settings → Desktop Web Sync</strong>, sign in with{' '}
+              <strong>{user.email}</strong>, and tap <strong>Sync now</strong>. Your data will appear here automatically.
+            </p>
+          </div>
+        ) : (
+          <WorkspaceView
+            uid={user.uid}
+            userEmail={user.email}
+            ws={ws}
+            page={page}
+            onPage={setPage}
+            month={month}
+            onMonth={setMonth}
+            query={query}
+            onQuery={setQuery}
+            typeFilter={typeFilter}
+            onTypeFilter={setTypeFilter}
+            activityFilter={activityFilter}
+            onActivityFilter={setActivityFilter}
+            theme={theme}
+            onTheme={setTheme}
+            hidden={hidden}
+            onToggleHidden={() => setHidden((h) => !h)}
+            onEditTxn={(t) => setEditingTxn(t)}
+            onAddTxn={(defaultDate) => setEditingTxn({ newDate: defaultDate })}
+            onEditAccount={(a) => setEditingAccount(a)}
+            onAddAccount={() => setEditingAccount('new')}
+            onEditHolding={(h) => setEditingHolding(h)}
+            onAddHolding={() => setEditingHolding('new')}
+            onSaveCategory={async (nextCat, prevName) => {
+              const renamed = prevName !== null && prevName !== nextCat.name;
+              const nextCategories =
+                prevName === null
+                  ? [...ws.meta.categories, nextCat]
+                  : ws.meta.categories.map((c) => (c.name === prevName ? nextCat : c));
+
+              const replaceCatInList = (items: unknown[]) =>
+                !renamed
+                  ? items
+                  : items.map((item) =>
+                      item && typeof item === 'object' && (item as { category?: unknown }).category === prevName
+                        ? { ...(item as Record<string, unknown>), category: nextCat.name }
+                        : item,
+                    );
+
+              if (renamed && prevName) {
+                const updates: Promise<void>[] = [];
+                for (const [mKey, txns] of Object.entries(ws.txnsByMonth)) {
+                  if (txns.some((t) => t.category === prevName)) {
+                    const updated = txns.map((t) =>
+                      t.category === prevName ? { ...t, category: nextCat.name } : t,
+                    );
+                    updates.push(saveMonthTxns(user.uid, ws.currency.code, mKey, updated));
+                  }
+                }
+                await Promise.all(updates);
+              }
+
+              await saveWorkspaceMeta(user.uid, ws.currency, {
+                ...ws.meta,
+                categories: nextCategories,
+                rules: replaceCatInList(ws.meta.rules),
+                recurring: replaceCatInList(ws.meta.recurring),
+              });
+              showToast('Category saved & synced to phone');
+            }}
+            onDeleteCategory={async (cat) => {
+              const fallback = cat.income ? 'Other Income' : 'Other';
+              const updates: Promise<void>[] = [];
+              for (const [mKey, txns] of Object.entries(ws.txnsByMonth)) {
+                if (txns.some((t) => t.category === cat.name)) {
+                  const updated = txns.map((t) =>
+                    t.category === cat.name ? { ...t, category: fallback } : t,
+                  );
+                  updates.push(saveMonthTxns(user.uid, ws.currency.code, mKey, updated));
+                }
+              }
+              await Promise.all(updates);
+
+              const replaceCatInList = (items: unknown[]) =>
+                items.map((item) =>
+                  item && typeof item === 'object' && (item as { category?: unknown }).category === cat.name
+                    ? { ...(item as Record<string, unknown>), category: fallback }
+                    : item,
+                );
+
+              const remaining = ws.meta.categories.filter((c) => c.name !== cat.name);
+              const nextCategories = remaining.some((c) => c.name === fallback)
+                ? remaining
+                : [...remaining, { name: fallback, emoji: '🔖', income: cat.income, budget: null }];
+
+              await saveWorkspaceMeta(user.uid, ws.currency, {
+                ...ws.meta,
+                categories: nextCategories,
+                rules: replaceCatInList(ws.meta.rules),
+                recurring: replaceCatInList(ws.meta.recurring),
+              });
+              showToast(`Deleted "${cat.name}" & synced to phone`);
+            }}
+          />
+        )}
+      </main>
+
+      {ws && editingTxn && (
+        <TxnModal
+          ws={ws}
+          initial={'id' in editingTxn ? editingTxn : null}
+          defaultDate={'id' in editingTxn ? undefined : editingTxn.newDate}
+          onClose={() => setEditingTxn(null)}
+          onSave={async (txn, oldMonth) => {
+            const newMonth = monthKeyOf(txn.timestamp);
+            if (oldMonth && oldMonth !== newMonth) {
+              const oldList = (ws.txnsByMonth[oldMonth] || []).filter((x) => !sameTxn(x, txn));
+              await saveMonthTxns(user.uid, ws.currency.code, oldMonth, oldList);
+            }
+            const curList = (ws.txnsByMonth[newMonth] || []).filter((x) => !sameTxn(x, txn));
+            await saveMonthTxns(user.uid, ws.currency.code, newMonth, [txn, ...curList]);
+            setEditingTxn(null);
+            showToast('Saved & synced to phone');
+          }}
+          onDelete={async (txn) => {
+            const mKey = monthKeyOf(txn.timestamp);
+            const nextList = (ws.txnsByMonth[mKey] || []).filter((x) => !sameTxn(x, txn));
+            await saveMonthTxns(user.uid, ws.currency.code, mKey, nextList);
+            setEditingTxn(null);
+            showToast('Deleted & synced to phone');
+          }}
+        />
+      )}
+
+      {ws && editingAccount && (
+        <AccountModal
+          ws={ws}
+          initial={editingAccount === 'new' ? null : editingAccount}
+          onClose={() => setEditingAccount(null)}
+          onSave={async (account) => {
+            const exists = ws.meta.accounts.some((a) => a.id === account.id);
+            const nextAccounts = exists
+              ? ws.meta.accounts.map((a) => (a.id === account.id ? account : a))
+              : [...ws.meta.accounts, account];
+            await saveWorkspaceMeta(user.uid, ws.currency, { ...ws.meta, accounts: nextAccounts });
+            setEditingAccount(null);
+            showToast('Account saved & synced to phone');
+          }}
+          onDelete={async (account) => {
+            const updates: Promise<void>[] = [];
+            for (const [mKey, txns] of Object.entries(ws.txnsByMonth)) {
+              if (txns.some((t) => t.accountId === account.id || t.toAccountId === account.id)) {
+                const updated = txns.map((t) =>
+                  t.accountId === account.id || t.toAccountId === account.id
+                    ? {
+                        ...t,
+                        accountId: t.accountId === account.id ? null : t.accountId,
+                        toAccountId: t.toAccountId === account.id ? null : t.toAccountId,
+                      }
+                    : t,
+                );
+                updates.push(saveMonthTxns(user.uid, ws.currency.code, mKey, updated));
+              }
+            }
+            await Promise.all(updates);
+
+            const detachFromList = (items: unknown[]) =>
+              items.map((item) => {
+                if (!item || typeof item !== 'object') return item;
+                const obj = item as Record<string, unknown>;
+                if (obj.accountId !== account.id && obj.toAccountId !== account.id) return item;
+                return {
+                  ...obj,
+                  ...(obj.accountId === account.id ? { accountId: null } : {}),
+                  ...(obj.toAccountId === account.id ? { toAccountId: null } : {}),
+                };
+              });
+
+            const nextAccounts = ws.meta.accounts.filter((a) => a.id !== account.id);
+            await saveWorkspaceMeta(user.uid, ws.currency, {
+              ...ws.meta,
+              accounts: nextAccounts,
+              rules: detachFromList(ws.meta.rules),
+              recurring: detachFromList(ws.meta.recurring),
+            });
+            setEditingAccount(null);
+            showToast(`Deleted "${account.name}" & synced to phone`);
+          }}
+        />
+      )}
+
+      {ws && editingHolding && (
+        <HoldingModal
+          ws={ws}
+          initial={editingHolding === 'new' ? null : editingHolding}
+          onClose={() => setEditingHolding(null)}
+          onSave={async (holding) => {
+            const exists = ws.meta.holdings.some((h) => h.id === holding.id);
+            const nextHoldings = exists
+              ? ws.meta.holdings.map((h) => (h.id === holding.id ? holding : h))
+              : [...ws.meta.holdings, holding];
+            await saveWorkspaceMeta(user.uid, ws.currency, { ...ws.meta, holdings: nextHoldings });
+            setEditingHolding(null);
+            showToast('Investment saved & synced');
+          }}
+          onDelete={async (holding) => {
+            const list = ws.meta.holdings.filter((h) => h.id !== holding.id);
+            await saveWorkspaceMeta(user.uid, ws.currency, { ...ws.meta, holdings: list });
+            setEditingHolding(null);
+            showToast('Investment removed & synced');
+          }}
+        />
+      )}
+
+      {toast && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 24,
+            right: 24,
+            background: 'var(--surface-hi)',
+            border: '1px solid var(--accent)',
+            color: 'var(--text)',
+            padding: '12px 18px',
+            borderRadius: 14,
+            fontWeight: 500,
+            zIndex: 60,
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AuthScreen() {
+  const [mode, setMode] = useState<'in' | 'up'>('in');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setInfo(null);
+    try {
+      if (mode === 'in') await signInWithEmailAndPassword(auth, email.trim(), password);
+      else await createUserWithEmailAndPassword(auth, email.trim(), password);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Authentication failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetPassword = async () => {
+    if (!email.trim() || !email.includes('@')) {
+      setError('Enter your email address first, then click Forgot password.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setInfo(null);
+    try {
+      await sendPasswordResetEmail(auth, email.trim());
+      setInfo(`Password reset link sent to ${email.trim()}. Check your inbox (and spam folder).`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not send reset email');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const googleSignIn = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Google sign-in failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="auth-shell">
+      <form className="auth-card" onSubmit={submit}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div className="brand-dot">K</div>
+          <div>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>Kosh Desktop</div>
+            <div className="dim" style={{ fontSize: 13 }}>
+              Net worth & expense tracker
+            </div>
+          </div>
+        </div>
+        <p className="dim" style={{ fontSize: 13, margin: '4px 0 0', lineHeight: 1.5 }}>
+          Sign in with the same account you connected in the Kosh Android app.
+        </p>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" className={`chip ${mode === 'in' ? 'active' : ''}`} onClick={() => setMode('in')}>
+            Sign in
+          </button>
+          <button type="button" className={`chip ${mode === 'up' ? 'active' : ''}`} onClick={() => setMode('up')}>
+            Create account
+          </button>
+        </div>
+        <input
+          className="input"
+          type="email"
+          placeholder="Email address"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          required
+        />
+        <input
+          className="input"
+          type="password"
+          placeholder="Password (6+ characters)"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          minLength={6}
+          required
+        />
+        {error && (
+          <div className="neg" style={{ fontSize: 13 }}>
+            {error}
+          </div>
+        )}
+        {info && (
+          <div className="pos" style={{ fontSize: 13 }}>
+            {info}
+          </div>
+        )}
+        <button className="btn btn-primary" type="submit" disabled={busy}>
+          {busy ? 'Please wait…' : mode === 'in' ? 'Sign in' : 'Create account'}
+        </button>
+        {mode === 'in' && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ border: 'none', background: 'transparent', color: 'var(--dim)', padding: '4px 8px', fontSize: 13 }}
+            onClick={resetPassword}
+            disabled={busy}
+          >
+            Forgot password? Send reset email
+          </button>
+        )}
+        <div className="divider" />
+        <button type="button" className="btn btn-ghost" onClick={googleSignIn} disabled={busy}>
+          Continue with Google
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function WorkspaceView({
+  userEmail,
+  ws,
+  page,
+  onPage,
+  month,
+  onMonth,
+  query,
+  onQuery,
+  typeFilter,
+  onTypeFilter,
+  activityFilter,
+  onActivityFilter,
+  theme,
+  onTheme,
+  hidden,
+  onToggleHidden,
+  onEditTxn,
+  onAddTxn,
+  onEditAccount,
+  onAddAccount,
+  onEditHolding,
+  onAddHolding,
+  onSaveCategory,
+  onDeleteCategory,
+}: {
+  uid: string;
+  userEmail: string | null;
+  ws: WorkspaceState;
+  page: Page;
+  onPage: (p: Page) => void;
+  month: string;
+  onMonth: (m: string) => void;
+  query: string;
+  onQuery: (q: string) => void;
+  typeFilter: 'ALL' | TxnType;
+  onTypeFilter: (t: 'ALL' | TxnType) => void;
+  activityFilter: ActivityFilter;
+  onActivityFilter: (f: ActivityFilter) => void;
+  theme: 'dark' | 'light';
+  onTheme: (t: 'dark' | 'light') => void;
+  hidden: boolean;
+  onToggleHidden: () => void;
+  onEditTxn: (t: Txn) => void;
+  onAddTxn: (defaultDate?: string) => void;
+  onEditAccount: (a: Account) => void;
+  onAddAccount: () => void;
+  onEditHolding: (h: Holding) => void;
+  onAddHolding: () => void;
+  onSaveCategory: (cat: Category, prevName: string | null) => Promise<void>;
+  onDeleteCategory: (cat: Category) => Promise<void>;
+}) {
+  const cur = ws.currency;
+  const derived = useMemo(() => deriveWorkspace(ws), [ws]);
+  const currentMonthKey = monthKeyOf(Date.now());
+
+  const [invSort, setInvSort] = useState<{
+    col: 'name' | 'kind' | 'institution' | 'reference' | 'invested' | 'currentValue' | 'rate' | 'maturityDate';
+    dir: 'asc' | 'desc';
+  }>({ col: 'currentValue', dir: 'desc' });
+
+  const toggleSort = (col: typeof invSort.col) => {
+    setInvSort((prev) => {
+      if (prev.col === col) return { col, dir: prev.dir === 'asc' ? 'desc' : 'asc' };
+      const numeric = col === 'invested' || col === 'currentValue' || col === 'rate';
+      return { col, dir: numeric ? 'desc' : 'asc' };
+    });
+  };
+
+  const investments = useMemo(() => {
+    const raw = derived.holdings.filter((h) => !HOLDING_KINDS[h.kind]?.liability);
+    const mult = invSort.dir === 'asc' ? 1 : -1;
+    return [...raw].sort((a, b) => {
+      const cmpStr = (x?: string | null, y?: string | null) => {
+        const ax = (x || '').trim();
+        const by = (y || '').trim();
+        if (!ax && !by) return 0;
+        if (!ax) return 1;
+        if (!by) return -1;
+        return ax.localeCompare(by, undefined, { sensitivity: 'base', numeric: true }) * mult;
+      };
+      const cmpNum = (x?: number | null, y?: number | null) => {
+        if (x == null && y == null) return 0;
+        if (x == null) return 1;
+        if (y == null) return -1;
+        return (x - y) * mult;
+      };
+      switch (invSort.col) {
+        case 'name':
+          return cmpStr(a.name, b.name);
+        case 'kind':
+          return cmpStr(HOLDING_KINDS[a.kind]?.label || a.kind, HOLDING_KINDS[b.kind]?.label || b.kind);
+        case 'institution':
+          return cmpStr(a.institution, b.institution);
+        case 'reference':
+          return cmpStr(a.reference, b.reference);
+        case 'invested':
+          return cmpNum(a.invested, b.invested);
+        case 'currentValue':
+          return cmpNum(a.currentValue, b.currentValue);
+        case 'rate':
+          return cmpNum(a.rate, b.rate);
+        case 'maturityDate':
+          return cmpStr(a.maturityDate, b.maturityDate);
+      }
+    });
+  }, [derived.holdings, invSort]);
+
+  const monthHeader = (title: string, showMonth = true) => (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20, gap: 12, flexWrap: 'wrap' }}>
+      <h1 style={{ margin: 0, fontSize: 26, fontWeight: 700 }}>{title}</h1>
+      {showMonth && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button className="btn btn-ghost" style={{ padding: '7px 10px' }} onClick={() => onMonth(shiftMonth(month, -1))}>
+            <ChevronLeft size={16} />
+          </button>
+          <span style={{ minWidth: 92, textAlign: 'center', fontWeight: 600 }}>{formatMonthLabel(month)}</span>
+          <button
+            className="btn btn-ghost"
+            style={{ padding: '7px 10px', opacity: month >= currentMonthKey ? 0.35 : 1 }}
+            disabled={month >= currentMonthKey}
+            onClick={() => onMonth(shiftMonth(month, 1))}
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  if (page === 'overview') {
+    return (
+      <OverviewPage
+        ws={ws}
+        derived={derived}
+        month={month}
+        hidden={hidden}
+        header={monthHeader(`Overview · ${cur.code}`)}
+        onEditTxn={onEditTxn}
+        onEditAccount={onEditAccount}
+        onNavigate={(nextPage) => onPage(nextPage)}
+        onFilterCategory={(cat) => {
+          const [y, m] = month.split('-').map(Number);
+          const lastDay = new Date(y, m, 0).getDate();
+          const fromDate = `${y}-${String(m).padStart(2, '0')}-01`;
+          const toDate = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+          onQuery('');
+          onTypeFilter('EXPENSE');
+          onActivityFilter({
+            ...EMPTY_ACTIVITY_FILTER,
+            categories: [cat],
+            fromDate,
+            toDate,
+          });
+          onPage('activity');
+        }}
+      />
+    );
+  }
+
+  if (page === 'activity') {
+    return (
+      <ActivityPage
+        ws={ws}
+        derived={derived}
+        month={month}
+        query={query}
+        onQuery={onQuery}
+        typeFilter={typeFilter}
+        onTypeFilter={onTypeFilter}
+        filter={activityFilter}
+        onFilter={onActivityFilter}
+        hidden={hidden}
+        renderHeader={(showMonth) => monthHeader('Activity', showMonth)}
+        onEditTxn={onEditTxn}
+        onAddTxn={onAddTxn}
+      />
+    );
+  }
+
+  if (page === 'calendar') {
+    return (
+      <CalendarPage
+        ws={ws}
+        derived={derived}
+        month={month}
+        onMonth={onMonth}
+        hidden={hidden}
+        header={monthHeader('Calendar')}
+        onEditTxn={onEditTxn}
+        onAddTxn={onAddTxn}
+      />
+    );
+  }
+
+  if (page === 'insights') {
+    return (
+      <InsightsPage
+        ws={ws}
+        derived={derived}
+        month={month}
+        hidden={hidden}
+        header={monthHeader('Insights')}
+        onEditTxn={onEditTxn}
+      />
+    );
+  }
+
+  if (page === 'settings') {
+    return (
+      <SettingsPage
+        ws={ws}
+        derived={derived}
+        userEmail={userEmail}
+        theme={theme}
+        onTheme={onTheme}
+        hidden={hidden}
+        onToggleHidden={onToggleHidden}
+        onSaveCategory={onSaveCategory}
+        onDeleteCategory={onDeleteCategory}
+      />
+    );
+  }
+
+  // Wealth & Investments page
+  const sortTh = (col: typeof invSort.col, label: string, right = false) => {
+    const active = invSort.col === col;
+    return (
+      <th
+        className={`sortable ${active ? 'sorted' : ''}`}
+        style={{ textAlign: right ? 'right' : 'left' }}
+        onClick={() => toggleSort(col)}
+      >
+        {label}
+        {active ? (invSort.dir === 'asc' ? ' ▲' : ' ▼') : ''}
+      </th>
+    );
+  };
+
+  const loans = derived.holdings.filter((h) => HOLDING_KINDS[h.kind]?.liability);
+  const exportCsv = () => {
+    const header = ['ID', 'Name', 'Type', 'Institution', 'Reference', 'Invested', 'Current Value', 'Rate %', 'Start Date', 'Maturity Date', 'Risk', 'Note'];
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = investments.map((h) =>
+      [h.id, h.name, HOLDING_KINDS[h.kind]?.label || h.kind, h.institution, h.reference, h.invested, h.currentValue, h.rate, h.startDate, h.maturityDate, h.risk, h.note]
+        .map(esc)
+        .join(','),
+    );
+    const blob = new Blob(['\uFEFF' + [header.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `kosh-${cur.code.toLowerCase()}-investments.csv`;
+    a.click();
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      {monthHeader('Wealth & Investments', false)}
+      <div className="grid-2">
+        <div className="panel">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 10 }}>
+            <div className="label">Accounts & Cards ({ws.meta.accounts.length})</div>
+            <button
+              className="chip"
+              style={{ padding: '4px 10px', fontSize: 12 }}
+              onClick={onAddAccount}
+            >
+              + Add
+            </button>
+          </div>
+          {ws.meta.accounts.map((a) => {
+            const bal = derived.balances.get(a.id) || 0;
+            const icon =
+              a.type === 'CREDIT_CARD' ? '💳' : a.type === 'CASH' ? '💵' : a.type === 'WALLET' ? '👛' : '🏦';
+            const typeLabel =
+              a.type === 'CREDIT_CARD'
+                ? 'Credit Card'
+                : a.type === 'CASH'
+                ? 'Cash'
+                : a.type === 'WALLET'
+                ? 'Wallet'
+                : 'Bank';
+            return (
+              <div key={a.id} className="row-item" onClick={() => onEditAccount(a)}>
+                <span style={{ fontSize: 20 }}>{icon}</span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {a.name}
+                  </div>
+                  <div className="dim" style={{ fontSize: 12 }}>
+                    {[
+                      a.bank || typeLabel,
+                      a.last4 ? `••${a.last4}` : null,
+                      a.type === 'CREDIT_CARD' && a.dueDay ? `Due ${a.dueDay}th` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                </div>
+                <div className={`tnum ${bal < 0 ? 'neg' : ''}`} style={{ fontWeight: 600 }}>
+                  {formatMoney(bal, cur, hidden)}
+                </div>
+                <Pencil size={13} className="dim" style={{ flexShrink: 0 }} />
+              </div>
+            );
+          })}
+          {ws.meta.accounts.length === 0 && <div className="dim">No accounts yet.</div>}
+        </div>
+
+        <div className="panel">
+          <div className="label" style={{ marginBottom: 12 }}>
+            Loans & Lending
+          </div>
+          {loans.map((l) => (
+            <div key={l.id} className="row-item" onClick={() => onEditHolding(l)}>
+              <span style={{ fontSize: 20 }}>📉</span>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontWeight: 600 }}>{l.name}</div>
+                <div className="dim" style={{ fontSize: 12 }}>
+                  {l.institution || 'Loan'}
+                </div>
+              </div>
+              <div className="tnum neg" style={{ fontWeight: 600 }}>
+                {formatMoney(l.currentValue, cur, hidden)}
+              </div>
+            </div>
+          ))}
+          {derived.people.map((p) => (
+            <div key={p.id} className="row-item" style={{ cursor: 'default' }}>
+              <span style={{ fontSize: 20 }}>🤝</span>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontWeight: 600 }}>{p.name}</div>
+                <div className="dim" style={{ fontSize: 12 }}>
+                  {p.amount > 0 ? 'Owes you' : p.amount < 0 ? 'You owe' : 'Settled'}
+                </div>
+              </div>
+              <div className={`tnum ${p.amount >= 0 ? 'pos' : 'neg'}`} style={{ fontWeight: 600 }}>
+                {formatMoney(Math.abs(p.amount), cur, hidden)}
+              </div>
+            </div>
+          ))}
+          {loans.length === 0 && derived.people.length === 0 && <div className="dim">No loans or lending balances.</div>}
+        </div>
+      </div>
+
+      <div className="panel">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, gap: 12, flexWrap: 'wrap' }}>
+          <div>
+            <div className="label">Investments ({investments.length})</div>
+            <div className="tnum" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
+              {formatMoney(investments.reduce((s, h) => s + h.currentValue, 0), cur, hidden)}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn btn-ghost" onClick={exportCsv}>
+              <Download size={15} /> CSV
+            </button>
+            <button className="btn btn-primary" onClick={onAddHolding}>
+              <Plus size={15} /> Add investment
+            </button>
+          </div>
+        </div>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="table">
+            <thead>
+              <tr>
+                {sortTh('name', 'Name')}
+                {sortTh('kind', 'Type')}
+                {sortTh('institution', 'Institution')}
+                {sortTh('reference', 'Reference')}
+                {sortTh('invested', 'Invested', true)}
+                {sortTh('currentValue', 'Current Value', true)}
+                {sortTh('rate', 'Rate', true)}
+                {sortTh('maturityDate', 'Maturity')}
+              </tr>
+            </thead>
+            <tbody>
+              {investments.map((h) => (
+                <tr key={h.id} className="clickable" onClick={() => onEditHolding(h)}>
+                  <td style={{ fontWeight: 600 }}>{h.name}</td>
+                  <td>
+                    {HOLDING_KINDS[h.kind]?.emoji} {HOLDING_KINDS[h.kind]?.label}
+                  </td>
+                  <td className="dim">{h.institution || '—'}</td>
+                  <td className="dim tnum">{h.reference || '—'}</td>
+                  <td className="tnum" style={{ textAlign: 'right' }}>
+                    {formatMoney(h.invested, cur, hidden)}
+                  </td>
+                  <td className="tnum" style={{ textAlign: 'right', fontWeight: 600 }}>
+                    {formatMoney(h.currentValue, cur, hidden)}
+                  </td>
+                  <td className="dim tnum" style={{ textAlign: 'right' }}>
+                    {h.rate ? `${h.rate}%` : '—'}
+                  </td>
+                  <td className="dim">{h.maturityDate || '—'}</td>
+                </tr>
+              ))}
+              {investments.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="dim">
+                    No investments recorded yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TxnRowItem({
+  txn,
+  ws,
+  derived,
+  hidden,
+  onClick,
+}: {
+  txn: Txn;
+  ws: WorkspaceState;
+  derived: ReturnType<typeof deriveWorkspace>;
+  hidden: boolean;
+  onClick: () => void;
+}) {
+  const accName =
+    txn.type === 'TRANSFER'
+      ? [txn.accountId ? derived.accountMap.get(txn.accountId)?.name : null, txn.toAccountId ? derived.accountMap.get(txn.toAccountId)?.name : null]
+          .filter(Boolean)
+          .join(' → ')
+      : txn.accountId
+      ? derived.accountMap.get(txn.accountId)?.name
+      : '';
+  const sign = txn.type === 'EXPENSE' ? '−' : txn.type === 'INCOME' ? '+' : '';
+  return (
+    <div className="row-item" onClick={onClick}>
+      <span style={{ fontSize: 20 }}>{derived.emojiOf(txn.category)}</span>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          {txn.note || txn.category}
+        </div>
+        <div className="dim" style={{ fontSize: 12 }}>
+          {[txn.note ? txn.category : null, accName].filter(Boolean).join(' · ')}
+        </div>
+      </div>
+      <div className={`tnum ${txn.type === 'INCOME' ? 'pos' : txn.type === 'TRANSFER' ? 'dim' : ''}`} style={{ fontWeight: 600 }}>
+        {sign}
+        {formatMoney(txn.amount, ws.currency, hidden)}
+      </div>
+    </div>
+  );
+}
+
+function Sparkline({ values, positive }: { values: number[]; positive: boolean }) {
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || 1;
+  const w = 600;
+  const h = 72;
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 6 - ((v - min) / span) * (h - 12);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const stroke = positive ? 'var(--pos)' : 'var(--neg)';
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 74, marginTop: 14, display: 'block' }}>
+      <polyline fill="none" stroke={stroke} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" points={pts.join(' ')} />
+    </svg>
+  );
+}
+
+function DonutChart({ values, centerTop, centerMain }: { values: number[]; centerTop: string; centerMain: string }) {
+  const total = values.reduce((a, b) => a + b, 0);
+  const r = 74;
+  const circ = 2 * Math.PI * r;
+  let offset = 0;
+  return (
+    <div style={{ position: 'relative', width: 184, height: 184, flexShrink: 0 }}>
+      <svg width="184" height="184" viewBox="0 0 184 184" style={{ transform: 'rotate(-90deg)' }}>
+        <circle cx="92" cy="92" r={r} fill="none" stroke="var(--surface-hi)" strokeWidth="20" />
+        {total > 0 &&
+          values.map((v, i) => {
+            const len = (v / total) * circ;
+            const el = (
+              <circle
+                key={i}
+                cx="92"
+                cy="92"
+                r={r}
+                fill="none"
+                stroke={CHART_COLORS[i % CHART_COLORS.length]}
+                strokeWidth="20"
+                strokeDasharray={`${Math.max(0, len - 2)} ${circ}`}
+                strokeDashoffset={-offset}
+              />
+            );
+            offset += len;
+            return el;
+          })}
+      </svg>
+      <div
+        style={{
+          position: 'absolute',
+          inset: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          textAlign: 'center',
+          padding: 20,
+        }}
+      >
+        <div className="label">{centerTop}</div>
+        <div className="tnum" style={{ fontWeight: 700, fontSize: 16, marginTop: 2 }}>
+          {centerMain}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TxnModal({
+  ws,
+  initial,
+  defaultDate,
+  onClose,
+  onSave,
+  onDelete,
+}: {
+  ws: WorkspaceState;
+  initial: Txn | null;
+  defaultDate?: string;
+  onClose: () => void;
+  onSave: (t: Txn, oldMonth: string | null) => Promise<void>;
+  onDelete: (t: Txn) => Promise<void>;
+}) {
+  const [type, setType] = useState<TxnType>(initial?.type || 'EXPENSE');
+  const [amount, setAmount] = useState(initial ? String(initial.amount) : '');
+  const [category, setCategory] = useState(
+    initial?.category || ws.meta.categories.find((c) => !c.income)?.name || 'Other',
+  );
+  const [accountId, setAccountId] = useState<number | ''>(initial?.accountId ?? ws.meta.accounts[0]?.id ?? '');
+  const [toAccountId, setToAccountId] = useState<number | ''>(initial?.toAccountId ?? '');
+  const [note, setNote] = useState(initial?.note || '');
+  const [dateStr, setDateStr] = useState(() => {
+    if (!initial && defaultDate) return defaultDate;
+    const d = new Date(initial?.timestamp || Date.now());
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
+  const [saving, setSaving] = useState(false);
+
+  const cats = ws.meta.categories.filter((c) => (type === 'INCOME' ? c.income : !c.income));
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = parseFloat(amount);
+    if (!val || val <= 0) return;
+    setSaving(true);
+    const [y, m, day] = dateStr.split('-').map(Number);
+    const ts = new Date(y, m - 1, day, 12, 0).getTime();
+    const txn: Txn = {
+      ...(initial || {
+        id: Date.now(),
+        syncId: crypto.randomUUID(),
+        source: 'MANUAL',
+        reviewed: true,
+      }),
+      amount: val,
+      type,
+      category: type === 'TRANSFER' ? initial?.category || 'Transfer' : category,
+      accountId: accountId === '' ? null : Number(accountId),
+      toAccountId: type === 'TRANSFER' && toAccountId !== '' ? Number(toAccountId) : null,
+      note: note.trim(),
+      timestamp: ts,
+    };
+    await onSave(txn, initial ? monthKeyOf(initial.timestamp) : null);
+    setSaving(false);
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <h3 style={{ margin: 0 }}>{initial ? 'Edit transaction' : 'New transaction'}</h3>
+          <button type="button" className="btn btn-ghost" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8 }}>
+          {(['EXPENSE', 'INCOME', 'TRANSFER'] as const).map((t) => (
+            <button key={t} type="button" className={`chip ${type === t ? 'active' : ''}`} onClick={() => setType(t)}>
+              {t === 'EXPENSE' ? 'Spent' : t === 'INCOME' ? 'Received' : 'Transfer'}
+            </button>
+          ))}
+        </div>
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            Amount ({ws.currency.symbol})
+          </div>
+          <input
+            className="input tnum"
+            type="number"
+            step="0.01"
+            placeholder={`Amount (${ws.currency.symbol})`}
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            required
+            autoFocus
+          />
+        </div>
+
+        {type !== 'TRANSFER' && (
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Category
+            </div>
+            <select className="input" value={category} onChange={(e) => setCategory(e.target.value)}>
+              {cats.map((c) => (
+                <option key={c.name} value={c.name}>
+                  {c.emoji} {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            {type === 'TRANSFER' ? 'From account' : 'Account'}
+          </div>
+          <select className="input" value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}>
+            <option value="">No account</option>
+            {ws.meta.accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {type === 'TRANSFER' && (
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              To account (optional)
+            </div>
+            <select className="input" value={toAccountId} onChange={(e) => setToAccountId(e.target.value ? Number(e.target.value) : '')}>
+              <option value="">To account (optional)</option>
+              {ws.meta.accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="grid-2">
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Date
+            </div>
+            <input className="input" type="date" value={dateStr} onChange={(e) => setDateStr(e.target.value)} required />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Note / Merchant
+            </div>
+            <input className="input" placeholder="Note / Merchant" value={note} onChange={(e) => setNote(e.target.value)} />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
+          {initial && (
+            <button type="button" className="btn btn-danger" style={{ marginRight: 'auto' }} onClick={() => onDelete(initial)}>
+              <Trash2 size={15} /> Delete
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function AccountModal({
+  ws,
+  initial,
+  onClose,
+  onSave,
+  onDelete,
+}: {
+  ws: WorkspaceState;
+  initial: Account | null;
+  onClose: () => void;
+  onSave: (a: Account) => Promise<void>;
+  onDelete: (a: Account) => Promise<void>;
+}) {
+  const derived = useMemo(() => deriveWorkspace(ws), [ws]);
+  const currentBalance = initial ? derived.balances.get(initial.id) ?? initial.openingBalance : 0;
+  const linkedTxnCount = useMemo(() => {
+    if (!initial) return 0;
+    return derived.allTxns.filter((t) => t.accountId === initial.id || t.toAccountId === initial.id).length;
+  }, [derived.allTxns, initial]);
+
+  const [type, setType] = useState<AccountType>(initial?.type || 'BANK');
+  const [name, setName] = useState(initial?.name || '');
+  const [bank, setBank] = useState(initial?.bank || '');
+  const [balanceStr, setBalanceStr] = useState(() => {
+    if (!initial) return '';
+    const display = initial.type === 'CREDIT_CARD' ? -currentBalance : currentBalance;
+    return String(Number(display.toFixed(2)));
+  });
+  const [last4, setLast4] = useState(initial?.last4 || '');
+  const [creditLimit, setCreditLimit] = useState(
+    initial?.creditLimit != null && initial.creditLimit > 0 ? String(initial.creditLimit) : '',
+  );
+  const [statementDay, setStatementDay] = useState(initial?.statementDay != null ? String(initial.statementDay) : '');
+  const [dueDay, setDueDay] = useState(initial?.dueDay != null ? String(initial.dueDay) : '');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const isCard = type === 'CREDIT_CARD';
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setError('Please enter an account name.');
+      return;
+    }
+
+    const parsedStmt = statementDay.trim() ? parseInt(statementDay.trim(), 10) : null;
+    if (isCard && parsedStmt !== null && (Number.isNaN(parsedStmt) || parsedStmt < 1 || parsedStmt > 31)) {
+      setError('Statement day must be between 1 and 31.');
+      return;
+    }
+    const parsedDue = dueDay.trim() ? parseInt(dueDay.trim(), 10) : null;
+    if (isCard && parsedDue !== null && (Number.isNaN(parsedDue) || parsedDue < 1 || parsedDue > 31)) {
+      setError('Payment due day must be between 1 and 31.');
+      return;
+    }
+
+    const entered = balanceStr.trim() !== '' ? parseFloat(balanceStr) : Number.NaN;
+    const target = Number.isNaN(entered) ? currentBalance : isCard ? -entered : entered;
+    const openingBalance = Number(((initial?.openingBalance || 0) + (target - currentBalance)).toFixed(2));
+    const parsedLimit = creditLimit.trim() ? parseFloat(creditLimit) : Number.NaN;
+
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave({
+        id: initial?.id || Date.now(),
+        name: trimmedName,
+        type,
+        openingBalance,
+        bank: bank.trim() || null,
+        last4: type === 'CASH' ? null : last4.trim() || null,
+        creditLimit: isCard && !Number.isNaN(parsedLimit) && parsedLimit > 0 ? parsedLimit : null,
+        statementDay: isCard ? parsedStmt : null,
+        dueDay: isCard ? parsedDue : null,
+      });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save account.');
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!initial) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onDelete(initial);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to delete account.');
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <h3 style={{ margin: 0 }}>{initial ? `Edit ${initial.name}` : 'New account / card'}</h3>
+          <button type="button" className="btn btn-ghost" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {(
+            [
+              ['BANK', '🏦 Bank'],
+              ['CREDIT_CARD', '💳 Credit card'],
+              ['CASH', '💵 Cash'],
+              ['WALLET', '👛 Wallet'],
+            ] as const
+          ).map(([t, label]) => (
+            <button
+              key={t}
+              type="button"
+              className={`chip ${type === t ? 'active' : ''}`}
+              onClick={() => {
+                if (initial && (t === 'CREDIT_CARD') !== (type === 'CREDIT_CARD')) {
+                  const display = t === 'CREDIT_CARD' ? -currentBalance : currentBalance;
+                  setBalanceStr(String(Number(display.toFixed(2))));
+                }
+                setType(t);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid-2">
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Account / Card name
+            </div>
+            <input
+              className="input"
+              placeholder={isCard ? 'e.g. Regalia Gold' : 'e.g. HDFC Savings'}
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setError(null);
+              }}
+              required
+              autoFocus
+            />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Bank / Issuer (optional)
+            </div>
+            <input
+              className="input"
+              placeholder="e.g. HDFC, Canara, DBS"
+              value={bank}
+              onChange={(e) => setBank(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className={type === 'CASH' ? '' : 'grid-2'}>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              {isCard ? `Amount you owe (${ws.currency.symbol})` : `Balance right now (${ws.currency.symbol})`}
+            </div>
+            <input
+              className="input tnum"
+              type="number"
+              step="any"
+              placeholder="0"
+              value={balanceStr}
+              onChange={(e) => setBalanceStr(e.target.value)}
+            />
+            {initial && (
+              <div className="dim" style={{ fontSize: 11, marginTop: 4 }}>
+                Adjusts opening balance; keeps all {linkedTxnCount} linked{' '}
+                {linkedTxnCount === 1 ? 'transaction' : 'transactions'} intact.
+              </div>
+            )}
+          </div>
+          {type !== 'CASH' && (
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Last digits (for alert matching)
+              </div>
+              <input
+                className="input tnum"
+                placeholder="e.g. 4464"
+                value={last4}
+                onChange={(e) => setLast4(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              />
+            </div>
+          )}
+        </div>
+
+        {isCard && (
+          <div className="grid-3">
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Credit limit ({ws.currency.symbol})
+              </div>
+              <input
+                className="input tnum"
+                type="number"
+                min="0"
+                step="any"
+                placeholder="Optional"
+                value={creditLimit}
+                onChange={(e) => setCreditLimit(e.target.value)}
+              />
+            </div>
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Statement day (1–31)
+              </div>
+              <input
+                className="input tnum"
+                type="number"
+                min="1"
+                max="31"
+                placeholder="e.g. 15"
+                value={statementDay}
+                onChange={(e) => setStatementDay(e.target.value.replace(/\D/g, '').slice(0, 2))}
+              />
+            </div>
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Due day (1–31)
+              </div>
+              <input
+                className="input tnum"
+                type="number"
+                min="1"
+                max="31"
+                placeholder="e.g. 5"
+                value={dueDay}
+                onChange={(e) => setDueDay(e.target.value.replace(/\D/g, '').slice(0, 2))}
+              />
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div className="neg" style={{ fontSize: 13 }}>
+            {error}
+          </div>
+        )}
+
+        {confirmDelete && initial ? (
+          <div
+            style={{
+              padding: 14,
+              borderRadius: 14,
+              background: 'color-mix(in srgb, var(--neg) 12%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--neg) 35%, transparent)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+              Delete <strong>{initial.name}</strong>?{' '}
+              {linkedTxnCount > 0
+                ? `Its ${linkedTxnCount} ${linkedTxnCount === 1 ? 'transaction' : 'transactions'} will be kept (unlinked from this account).`
+                : 'This account has no linked transactions.'}
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: '7px 12px', fontSize: 13 }}
+                onClick={() => setConfirmDelete(false)}
+                disabled={saving}
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ padding: '7px 12px', fontSize: 13 }}
+                onClick={handleDelete}
+                disabled={saving}
+              >
+                {saving ? 'Deleting…' : 'Confirm delete'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
+            {initial && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ marginRight: 'auto' }}
+                onClick={() => setConfirmDelete(true)}
+                disabled={saving}
+              >
+                <Trash2 size={15} /> Delete
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={saving || !name.trim()}>
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+          </div>
+        )}
+      </form>
+    </div>
+  );
+}
+
+function HoldingModal({
+  ws,
+  initial,
+  onClose,
+  onSave,
+  onDelete,
+}: {
+  ws: WorkspaceState;
+  initial: Holding | null;
+  onClose: () => void;
+  onSave: (h: Holding) => Promise<void>;
+  onDelete: (h: Holding) => Promise<void>;
+}) {
+  const derived = useMemo(() => deriveWorkspace(ws), [ws]);
+  const linkedDelta = initial ? derived.holdingDeltas.get(initial.id) || 0 : 0;
+
+  const [name, setName] = useState(initial?.name || '');
+  const [kind, setKind] = useState<HoldingKind>(initial?.kind || 'FD');
+  const [institution, setInstitution] = useState(initial?.institution || '');
+  const [reference, setReference] = useState(initial?.reference || '');
+  const [invested, setInvested] = useState(initial ? String(initial.invested) : '');
+  const [currentValue, setCurrentValue] = useState(initial ? String(initial.currentValue) : '');
+  const [rate, setRate] = useState(initial?.rate != null ? String(initial.rate) : '');
+  const [startDate, setStartDate] = useState(initial?.startDate || '');
+  const [maturityDate, setMaturityDate] = useState(initial?.maturityDate || '');
+  const [note, setNote] = useState(initial?.note || '');
+  const [saving, setSaving] = useState(false);
+
+  const isLiability = Boolean(HOLDING_KINDS[kind]?.liability);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    const inv = parseFloat(invested) || 0;
+    const val = currentValue.trim() !== '' ? parseFloat(currentValue) || 0 : inv;
+    const storedInvested = isLiability ? inv : Math.max(0, Number((inv - linkedDelta).toFixed(2)));
+    const storedValue = isLiability
+      ? Math.max(0, Number((val + linkedDelta).toFixed(2)))
+      : Math.max(0, Number((val - linkedDelta).toFixed(2)));
+    await onSave({
+      id: initial?.id || Date.now(),
+      name: name.trim(),
+      kind,
+      institution: institution.trim() || null,
+      reference: reference.trim() || null,
+      invested: storedInvested,
+      currentValue: storedValue,
+      rate: rate ? parseFloat(rate) : null,
+      startDate: startDate || null,
+      maturityDate: maturityDate || null,
+      maturityValue: initial?.maturityValue ?? null,
+      units: initial?.units ?? null,
+      monthly: initial?.monthly ?? null,
+      risk: initial?.risk ?? null,
+      note: note.trim(),
+    });
+    setSaving(false);
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <h3 style={{ margin: 0 }}>{initial ? `Edit ${initial.name}` : 'New investment'}</h3>
+          <button type="button" className="btn btn-ghost" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            Type
+          </div>
+          <select className="input" value={kind} onChange={(e) => setKind(e.target.value as HoldingKind)}>
+            {(Object.keys(HOLDING_KINDS) as HoldingKind[]).map((k) => (
+              <option key={k} value={k}>
+                {HOLDING_KINDS[k].emoji} {HOLDING_KINDS[k].label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            Name
+          </div>
+          <input className="input" placeholder="e.g. HDFC FD, Nifty 50 Index" value={name} onChange={(e) => setName(e.target.value)} required />
+        </div>
+
+        <div className="grid-2">
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Bank / Institution
+            </div>
+            <input className="input" placeholder="e.g. Canara, Zerodha" value={institution} onChange={(e) => setInstitution(e.target.value)} />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              FD / Folio / Ref No.
+            </div>
+            <input className="input" placeholder="Account or folio number" value={reference} onChange={(e) => setReference(e.target.value)} />
+          </div>
+        </div>
+
+        <div className="grid-2">
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              {isLiability ? `Original principal (${ws.currency.symbol})` : `Invested (${ws.currency.symbol})`}
+            </div>
+            <input className="input tnum" type="number" step="0.01" placeholder="0" value={invested} onChange={(e) => setInvested(e.target.value)} />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              {isLiability ? `Balance remaining (${ws.currency.symbol})` : `Current value (${ws.currency.symbol})`}
+            </div>
+            <input className="input tnum" type="number" step="0.01" placeholder="0" value={currentValue} onChange={(e) => setCurrentValue(e.target.value)} />
+          </div>
+        </div>
+
+        <div className="grid-3">
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Interest rate (%)
+            </div>
+            <input className="input tnum" type="number" step="0.01" placeholder="e.g. 7.5" value={rate} onChange={(e) => setRate(e.target.value)} />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Start date
+            </div>
+            <input className="input" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Maturity date
+            </div>
+            <input className="input" type="date" value={maturityDate} onChange={(e) => setMaturityDate(e.target.value)} />
+          </div>
+        </div>
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            Note (optional)
+          </div>
+          <input className="input" placeholder="Any extra details or holder name" value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
+          {initial && (
+            <button type="button" className="btn btn-danger" style={{ marginRight: 'auto' }} onClick={() => onDelete(initial)}>
+              <Trash2 size={15} /> Delete
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

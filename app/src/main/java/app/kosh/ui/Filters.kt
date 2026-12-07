@@ -64,7 +64,7 @@ fun matchesQuery(t: Txn, q: String, data: AppData): Boolean {
     val tag = q.removePrefix("#")
     if (t.tagList().any { it.contains(tag) }) return true
     // "450" finds ₹450 and ₹450.50; "1,200" works too.
-    val number = q.replace(",", "").removePrefix("₹")
+    val number = q.replace(",", "").removePrefix("₹").removePrefix("$").removePrefix(app.kosh.data.ActiveCurrency.current.symbol)
     return number.toDoubleOrNull() != null && t.amount.editable().startsWith(number.removeSuffix(".0"))
 }
 

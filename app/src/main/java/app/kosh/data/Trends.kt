@@ -200,15 +200,19 @@ object Trends {
         val months = (count - 1 downTo 0).map { current.minusMonths(it.toLong()) }
         val sums = HashMap<YearMonth, Double>()
         for (t in data.txns) {
-            if (t.type != TxnType.EXPENSE || t.category != category) continue
+            val delta = when {
+                t.type == TxnType.EXPENSE && t.category == category -> t.amount
+                t.type == TxnType.INCOME && t.refundFor == category -> -t.amount
+                else -> continue
+            }
             val m = t.month()
-            if (m >= months.first()) sums[m] = (sums[m] ?: 0.0) + t.amount
+            if (m >= months.first()) sums[m] = (sums[m] ?: 0.0) + delta
         }
-        return months.map { it to (sums[it] ?: 0.0) }
+        return months.map { it to (sums[it] ?: 0.0).coerceAtLeast(0.0) }
     }
 
-    /** Income for [month] by category, biggest first. */
+    /** Income for [month] by category, biggest first (excluding refunds linked to spending categories). */
     fun incomeBySource(data: AppData, month: YearMonth): List<Pair<String, Double>> =
-        data.txns.filter { it.type == TxnType.INCOME && it.month() == month }
+        data.txns.filter { it.type == TxnType.INCOME && it.refundFor == null && it.month() == month }
             .groupBy { it.category }.map { (k, v) -> k to v.sumOf { it.amount } }.sortedByDescending { it.second }
 }

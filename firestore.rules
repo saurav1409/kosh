@@ -1,0 +1,208 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (Kosh Personal Finance App)
+// ===============================================================
+//
+// All user data is strictly isolated per authenticated user under
+// `users/{userId}`. No document is stored at `users/{userId}` itself,
+// and all other paths are denied by default.
+//
+// 1. Collection: users/{userId}/kosh_meta
+//    Document ID: {currencyCode} — 2 to 5 uppercase ASCII letters (^[A-Z]{2,5}$)
+//    Fields (all required, no extraneous fields allowed):
+//      - code: string (required, immutable, 2-5 uppercase ASCII chars, must equal currencyCode)
+//      - symbol: string (required, 1-6 chars) - currency display symbol (e.g., "₹", "$")
+//      - name: string (required, 1-64 chars) - currency display name
+//      - indianGrouping: bool (required) - whether to use Indian number grouping
+//      - custom: bool (required) - whether the currency is user-defined
+//      - updatedAt: int (required, > 0) - positive epoch milliseconds
+//      - updatedBy: string (required, 1-80 chars) - originating device identifier
+//      - payload: string (required, <= 900000 UTF-8 bytes) - JSON snapshot of accounts,
+//        categories, holdings, people, recurring, settings, rules, and points
+//
+// 2. Collection: users/{userId}/kosh_meta/{currencyCode}/months
+//    Document ID: {monthKey} — YYYY-MM format (^[0-9]{4}-(0[1-9]|1[0-2])$)
+//    Fields (all required, no extraneous fields allowed):
+//      - month: string (required, immutable, 7 chars, must equal monthKey)
+//      - updatedAt: int (required, > 0) - positive epoch milliseconds
+//      - updatedBy: string (required, 1-80 chars) - originating device identifier
+//      - payload: string (required, <= 900000 UTF-8 bytes) - JSON array of transactions
+//        for that month
+//
+// 3. Collection: users/{userId}/kosh_vault
+//    Document ID: {vaultDoc} — strictly 'vault'
+//    Fields (all required, no extraneous fields allowed):
+//      - version: int (required, 1..10) - vault snapshot schema version
+//      - updatedAt: int (required, > 0) - positive epoch milliseconds
+//      - updatedBy: string (required, 1-80 chars) - originating device identifier
+//      - payload: string (required, <= 900000 UTF-8 bytes) - JSON snapshot of critical
+//        vault items (logins, bank accounts, cards, IDs, secure notes)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path scoped to userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify all required fields are present in the resulting document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Verify the resulting document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Verify immutable fields are not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string type and character length bounds
+    function validStringLength(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    // Validate string type and UTF-8 byte length upper bound
+    function validPayloadBytes(value, maxBytes) {
+      return value is string && value.toUtf8().size() <= maxBytes;
+    }
+
+    // Validate positive epoch millisecond integer
+    function isPositiveInt(value) {
+      return value is int && value > 0;
+    }
+
+    // Validate currencyCode document ID (2-5 uppercase ASCII letters)
+    function isValidCurrencyCode(currencyCode) {
+      return currencyCode is string && currencyCode.matches('^[A-Z]{2,5}$');
+    }
+
+    // Validate monthKey document ID (YYYY-MM with valid month 01-12)
+    function isValidMonthKey(monthKey) {
+      return monthKey is string && monthKey.matches('^[0-9]{4}-(0[1-9]|1[0-2])$');
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidKoshMeta(data, currencyCode) {
+      let allowedFields = [
+        'code',
+        'symbol',
+        'name',
+        'indianGrouping',
+        'custom',
+        'updatedAt',
+        'updatedBy',
+        'payload'
+      ];
+      return isValidCurrencyCode(currencyCode) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data.code, 2, 5) &&
+             data.code == currencyCode &&
+             validStringLength(data.symbol, 1, 6) &&
+             validStringLength(data.name, 1, 64) &&
+             data.indianGrouping is bool &&
+             data.custom is bool &&
+             isPositiveInt(data.updatedAt) &&
+             validStringLength(data.updatedBy, 1, 80) &&
+             validPayloadBytes(data.payload, 900000);
+    }
+
+    function isValidMonthDoc(data, monthKey) {
+      let allowedFields = [
+        'month',
+        'updatedAt',
+        'updatedBy',
+        'payload'
+      ];
+      return isValidMonthKey(monthKey) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data.month, 7, 7) &&
+             data.month == monthKey &&
+             isPositiveInt(data.updatedAt) &&
+             validStringLength(data.updatedBy, 1, 80) &&
+             validPayloadBytes(data.payload, 900000);
+    }
+
+    function isValidVaultDoc(data, vaultDoc) {
+      let allowedFields = [
+        'version',
+        'updatedAt',
+        'updatedBy',
+        'payload'
+      ];
+      return vaultDoc == 'vault' &&
+             hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.version is int &&
+             data.version >= 1 &&
+             data.version <= 10 &&
+             isPositiveInt(data.updatedAt) &&
+             validStringLength(data.updatedBy, 1, 80) &&
+             validPayloadBytes(data.payload, 900000);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny all paths unless explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Per-user currency metadata snapshots
+    match /users/{userId}/kosh_meta/{currencyCode} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidKoshMeta(request.resource.data, currencyCode);
+      allow update: if isOwner(userId) &&
+                       isValidKoshMeta(request.resource.data, currencyCode) &&
+                       areImmutableFieldsUnchanged(['code']);
+      allow delete: if isOwner(userId);
+
+      // Per-user, per-currency monthly transaction snapshots
+      match /months/{monthKey} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidCurrencyCode(currencyCode) &&
+                         isValidMonthDoc(request.resource.data, monthKey);
+        allow update: if isOwner(userId) &&
+                         isValidCurrencyCode(currencyCode) &&
+                         isValidMonthDoc(request.resource.data, monthKey) &&
+                         areImmutableFieldsUnchanged(['month']);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Per-user Secure Vault snapshot (strictly single document 'vault')
+    match /users/{userId}/kosh_vault/{vaultDoc} {
+      allow read: if isOwner(userId) && vaultDoc == 'vault';
+      allow create: if isOwner(userId) &&
+                       isValidVaultDoc(request.resource.data, vaultDoc);
+      allow update: if isOwner(userId) &&
+                       isValidVaultDoc(request.resource.data, vaultDoc);
+      allow delete: if isOwner(userId) && vaultDoc == 'vault';
+    }
+  }
+}

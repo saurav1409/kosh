@@ -1,9 +1,9 @@
 package app.kosh.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -195,35 +195,54 @@ fun CategoryHistoryPanel(data: AppData) {
     val usual = past.map { it.second }.takeIf { it.isNotEmpty() }?.average() ?: 0.0
     val next = Trends.predict(past.takeLast(6).map { it.second })
     val thisMonth = history.last().second
-    Panel {
-        Label("A category over time")
+    Panel(padding = 0.dp) {
+        Label("A category over time", Modifier.padding(start = 18.dp, end = 18.dp, top = 18.dp))
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            choices.take(10).forEach { c -> Chip("${data.emoji(c)} $c", c == category, { picked = c }) }
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(choices.take(10)) { c -> Chip("${data.emoji(c)} $c", c == category, { picked = c }) }
         }
-        Spacer(Modifier.height(14.dp))
+        Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 18.dp)) {
         if (past.isEmpty()) {
             EmptyNote("Only this month so far for $category. Come back after a month or two.")
         } else {
-            Text(
-                "Usually ${money(Math.rint(usual))} a month",
-                style = MaterialTheme.typography.titleMedium.merge(MoneyStyle),
+            var pickedBar by remember(category) { mutableIntStateOf(-1) }
+            val inspected = history.getOrNull(pickedBar)
+            Row(verticalAlignment = Alignment.Bottom) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Usually ${money(Math.rint(usual))} a month",
+                        style = MaterialTheme.typography.titleMedium.merge(MoneyStyle),
+                    )
+                    val change = if (usual > 0) (next - usual) / usual else 0.0
+                    Text(
+                        if (inspected != null) "${full(inspected.first)}: ${money(Math.rint(inspected.second))}"
+                        else "Next month likely about ${money(Math.rint(next))}" +
+                            if (abs(change) >= 0.05) " (${if (change > 0) "up" else "down"} ${pct(abs(change))} on usual)" else ", about the usual",
+                        color = if (inspected != null) K.accent else if (change >= 0.15) K.neg else K.dim,
+                        style = MaterialTheme.typography.bodySmall.merge(if (inspected != null) MoneyStyle else MaterialTheme.typography.bodySmall),
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Bars(
+                history.map { it.second }, K.chart(0).copy(alpha = 0.55f), K.accent,
+                Modifier.fillMaxWidth().height(96.dp),
+                highlight = history.lastIndex,
+                selected = pickedBar,
+                onSelect = { pickedBar = it },
             )
-            val change = if (usual > 0) (next - usual) / usual else 0.0
-            Text(
-                "Next month likely about ${money(Math.rint(next))}" +
-                    if (abs(change) >= 0.05) " (${if (change > 0) "up" else "down"} ${pct(abs(change))} on usual)" else ", about the usual",
-                color = if (change >= 0.15) K.neg else K.dim, style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(14.dp))
-            Bars(history.map { it.second }, K.chart(0).copy(alpha = 0.55f), K.accent, Modifier.fillMaxWidth().height(96.dp), highlight = history.lastIndex)
             Spacer(Modifier.height(6.dp))
             Row {
                 history.forEachIndexed { i, (m, _) ->
+                    val on = i == pickedBar
                     Text(
                         // Every other month, ending on this one, so twelve labels fit on a phone.
-                        if (i % 2 == history.lastIndex % 2) short(m) else "",
-                        Modifier.weight(1f), textAlign = TextAlign.Center, color = K.dim, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                        if (on || i % 2 == history.lastIndex % 2) short(m) else "",
+                        Modifier.weight(1f), textAlign = TextAlign.Center,
+                        color = if (on) K.accent else K.dim, style = MaterialTheme.typography.labelSmall, maxLines = 1,
                     )
                 }
             }
@@ -233,6 +252,7 @@ fun CategoryHistoryPanel(data: AppData) {
                 "This month so far ${money(Math.rint(thisMonth))} · highest was ${full(peak.first)} at ${money(Math.rint(peak.second))}",
                 color = K.dim, style = MaterialTheme.typography.bodySmall,
             )
+        }
         }
     }
 }
@@ -321,18 +341,38 @@ fun RecordsPanel(data: AppData) {
         )
         Spacer(Modifier.height(14.dp))
         // Every month's savings, so the records sit in context.
+        var pickedRec by remember(r.months) { mutableIntStateOf(-1) }
         val saved = r.months.map { it.saved }
-        Bars(saved.map { it.coerceAtLeast(0.0) }, K.pos.copy(alpha = 0.5f), K.pos, Modifier.fillMaxWidth().height(56.dp), highlight = r.months.indexOf(r.best))
+        Bars(
+            saved.map { it.coerceAtLeast(0.0) }, K.pos.copy(alpha = 0.5f), K.pos,
+            Modifier.fillMaxWidth().height(60.dp),
+            highlight = r.months.indexOf(r.best),
+            selected = pickedRec,
+            onSelect = { pickedRec = it },
+        )
         Spacer(Modifier.height(4.dp))
         Row {
-            r.months.forEach { m ->
+            r.months.forEachIndexed { i, m ->
+                val on = i == pickedRec
                 Text(
                     short(m.month).take(1), Modifier.weight(1f), textAlign = TextAlign.Center,
-                    color = if (m.saved < 0) K.neg else K.dim, style = MaterialTheme.typography.labelSmall,
+                    color = if (on) K.accent else if (m.saved < 0) K.neg else K.dim,
+                    fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                    style = MaterialTheme.typography.labelSmall,
                 )
             }
         }
-        Text("Money saved each month; red letters are months that ended overspent.", color = K.dim, style = MaterialTheme.typography.labelSmall)
+        val inspectedRec = r.months.getOrNull(pickedRec)
+        Text(
+            if (inspectedRec != null) {
+                "${full(inspectedRec.month)}: ${signed(inspectedRec.saved)} ${if (inspectedRec.saved >= 0) "saved" else "net"} " +
+                    "(${moneyShort(inspectedRec.income)} in · ${moneyShort(inspectedRec.spending)} out)"
+            } else {
+                "Money saved each month; red letters are months that ended overspent."
+            },
+            color = if (inspectedRec != null) (if (inspectedRec.saved >= 0) K.pos else K.neg) else K.dim,
+            style = MaterialTheme.typography.labelSmall,
+        )
     }
 }
 

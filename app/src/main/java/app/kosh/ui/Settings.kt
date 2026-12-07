@@ -4,7 +4,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -28,12 +30,20 @@ fun SettingsScreen(
     smsOn: Boolean,
     notifOn: Boolean,
     scanning: Boolean,
+    themeMode: ThemeMode,
+    onTheme: (ThemeMode) -> Unit,
+    discreet: Boolean,
+    onToggleDiscreet: () -> Unit,
+    appLockOn: Boolean,
+    canLock: Boolean,
+    onToggleAppLock: () -> Unit,
     onBack: () -> Unit,
     onEnableSms: () -> Unit,
     onScan: (Int) -> Unit,
     onNotifSettings: () -> Unit,
     onCategories: () -> Unit,
     onRecurring: () -> Unit,
+    onRules: () -> Unit,
     remindersOn: Boolean,
     onAllowReminders: () -> Unit,
     onImport: () -> Unit,
@@ -43,11 +53,21 @@ fun SettingsScreen(
     onBackupNow: () -> Unit,
     onBackupOff: () -> Unit,
     onWipe: () -> Unit,
+    onCurrency: () -> Unit = {},
+    onFxTransfer: () -> Unit = {},
+    cloudStatus: app.kosh.data.CloudSync.Status = app.kosh.data.CloudSync.Status(),
+    onCloudSync: () -> Unit = {},
+    vaultPassphraseSet: Boolean = false,
+    onVaultPassphrase: () -> Unit = {},
+    vaultCount: Int = 0,
+    onVault: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
 ) {
     var confirmWipe by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().background(K.bg)) {
         TopBar("Settings", onBack)
         LazyColumn(
+            state = listState,
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.navigationBarsPadding(),
@@ -108,6 +128,83 @@ fun SettingsScreen(
                 }
             }
 
+            item { SectionHeader("Desktop Web Sync") }
+            item {
+                val sub = when {
+                    !cloudStatus.signedIn -> "Sign in to view & edit on desktop (moneymatetracked.web.app)"
+                    cloudStatus.syncing -> "${cloudStatus.email} · Syncing…"
+                    else -> "${cloudStatus.email} · Connected"
+                }
+                Panel(padding = 0.dp) {
+                    NavRow("Cloud Sync & Web Access", sub, onCloudSync)
+                    NavRow(
+                        "Vault passphrase",
+                        if (vaultPassphraseSet) "Set: your vault is synced and backed up locked with it"
+                        else "Not set: your vault is not synced or included in backups",
+                        onVaultPassphrase,
+                    )
+                }
+            }
+
+            item { SectionHeader("Secure Vault") }
+            item {
+                val vaultSub = if (vaultCount == 0) {
+                    "Save website passwords, bank details, cards & IDs"
+                } else {
+                    "$vaultCount saved ${if (vaultCount == 1) "item" else "items"} · Passwords, banks, cards & IDs"
+                }
+                Panel(padding = 0.dp) {
+                    NavRow("Open Secure Vault", vaultSub, onVault)
+                }
+            }
+
+            item { SectionHeader("Currency") }
+            item {
+                val cur = LocalCurrency.current
+                Panel(padding = 0.dp) {
+                    NavRow("Currency workspace", "${cur.symbol} ${cur.code} · ${cur.name}", onCurrency)
+                    Divider()
+                    NavRow("Transfer between currencies", "Move money across currency accounts with FX rate & charges", onFxTransfer)
+                }
+            }
+
+            item { SectionHeader("Appearance") }
+            item {
+                Panel {
+                    Text("Theme", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(10.dp))
+                    Segments(ThemeMode.entries.map { it.label }, themeMode.ordinal) { onTheme(ThemeMode.entries[it]) }
+                    Spacer(Modifier.height(14.dp))
+                    Divider()
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth().clickable(onClick = onToggleDiscreet).padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Privacy mode", style = MaterialTheme.typography.titleMedium)
+                            Text("Hide balances and amounts on screen", color = K.dim, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(checked = discreet, onCheckedChange = { onToggleDiscreet() })
+                    }
+                    if (canLock) {
+                        Spacer(Modifier.height(10.dp))
+                        Divider()
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            Modifier.fillMaxWidth().clickable(onClick = onToggleAppLock).padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("App lock", style = MaterialTheme.typography.titleMedium)
+                                Text("Require fingerprint, face or screen PIN to open Kosh", color = K.dim, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(checked = appLockOn, onCheckedChange = { onToggleAppLock() })
+                        }
+                    }
+                }
+            }
+
             item { SectionHeader("Organise") }
             item {
                 Panel(padding = 0.dp) {
@@ -115,7 +212,14 @@ fun SettingsScreen(
                     Divider()
                     NavRow(
                         "Recurring transactions",
-                        if (data.recurring.isEmpty()) "Rent, SIPs, subscriptions, salary" else "${data.recurring.size} repeating every month", onRecurring,
+                        if (data.recurring.isEmpty()) "Rent, SIPs, subscriptions, salary" else "${data.recurring.size} scheduled", onRecurring,
+                    )
+                    Divider()
+                    val ruleCount = data.rules.size
+                    NavRow(
+                        "Auto-categorisation rules",
+                        if (ruleCount == 0) "Learned from your alert corrections" else "$ruleCount ${if (ruleCount == 1) "rule" else "rules"} active",
+                        onRules,
                     )
                 }
             }
@@ -256,7 +360,7 @@ private fun CategorySheet(c: Category?, close: () -> Unit, run: (suspend Repo.()
             }
         }
         Field("Emoji", emoji, { emoji = it.take(4) })
-        if (!income) Field("Monthly budget (optional)", budget, { budget = it }, number = true, prefix = "₹")
+        if (!income) Field("Monthly budget (optional)", budget, { budget = it }, number = true, prefix = LocalCurrency.current.symbol)
         PrimaryButton("Save", enabled = name.isNotBlank(), onClick = {
             val saved = Category(name.trim(), emoji.ifBlank { "🔖" }, income, if (income) null else budget.toDoubleOrNull()?.takeIf { it > 0 })
             run { dao.put(saved) }

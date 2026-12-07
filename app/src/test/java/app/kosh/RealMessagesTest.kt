@@ -85,6 +85,20 @@ class RealMessagesTest {
         assertFalse(r.paysCard)
     }
 
+    @Test fun hdfcUpiEmailReadsReferenceNumberAndAccount() {
+        val email = "HDFC Bank InstaAlerts. ❗ You have done a UPI txn. Check details! Dear Customer, Rs.275.00 has been debited from account **1234 to VPA rohit@okaxis ROHIT on 30-01-26. Your UPI transaction reference number is 016004280001."
+        val r = p("HDFC Bank InstaAlerts", email)
+        assertEquals(275.0, r.amount, 0.001)
+        assertEquals(TxnType.EXPENSE, r.type)
+        assertEquals("1234", r.last4)
+        assertEquals("HDFC", r.bank)
+        assertEquals("016004280001", r.refNo)
+        // Also handles "account number ending 1234"
+        val r2 = p("HDFC Bank InstaAlerts", "HDFC Bank InstaAlerts. Rs.275.00 debited from account number ending 1234 to VPA rohit@okaxis. Ref no. is 016004280001")
+        assertEquals("1234", r2.last4)
+        assertEquals("016004280001", r2.refNo)
+    }
+
     @Test fun hdfcMerchantNamesAreKeptWhole() {
         fun to(name: String) = p(hdfc, "Sent Rs.100.00\nFrom HDFC Bank A/C *1234\nTo $name\nOn 04/04/26\nRef 266460920002\nNot You?\nCall 18002586161/SMS BLOCK UPI to 7308080808").merchant
         assertEquals("Indian Mountaineering Fou", to("INDIAN MOUNTAINEERING FOU"))

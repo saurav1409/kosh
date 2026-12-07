@@ -1,6 +1,8 @@
 package app.kosh.capture
 
+import app.kosh.data.CurrencySpec
 import app.kosh.data.TxnType
+import java.util.Locale
 
 data class ParsedAlert(
     val amount: Double,
@@ -16,6 +18,8 @@ data class ParsedAlert(
     val cardPayment: Boolean,
     /** Money leaving a bank account to pay a credit-card bill (to CRED, American Express…): a transfer, not spending. */
     val paysCard: Boolean = false,
+    /** ISO currency code detected from the alert (defaults to "INR"). */
+    val currency: String = "INR",
 )
 
 /**
@@ -27,13 +31,13 @@ object AlertParser {
     private val I = RegexOption.IGNORE_CASE
     private const val NUM = """([0-9][0-9,]*(?:\.\d{1,2})?)"""
 
-    private val AMOUNT = Regex("""(?<![A-Za-z])(?:rs\.?|inr|₹)\s*$NUM""", I)
+    private val AMOUNT = Regex("""(?<![A-Za-z])(rs\.?|inr|₹|us\$|usd|\$)\s*$NUM""", I)
     private val AMOUNT_BARE = Regex("""(?:debited|credited)\s+(?:by|with|for)\s+$NUM""", I)
     private val BALANCE = Regex(
-        """\bbal(?:ance)?\.?\s*(?:is|:|-)?\s*(?:rs\.?|inr|₹)?\s*$NUM""", I
+        """\bbal(?:ance)?\.?\s*(?:is|:|-)?\s*(?:rs\.?|inr|₹|us\$|usd|\$)?\s*$NUM""", I
     )
     private val ACCOUNT = Regex(
-        """\b(a/c|acct|account|ac|card|cc)(?![a-wyz])\.?\s*(?:no\.?|number|ending(?:\s+(?:with|in))?)?\s*[:\-]?\s*[x*.#]*\s*(\d{3,})""", I
+        """\b(a/c|acct|account|ac|card|cc)(?![a-wyz])\.?\s*(?:(?:no\.?|number)\s*)?(?:ending(?:\s+(?:with|in))?\s*)?[:\-]?\s*[x*.#]*\s*(\d{3,})""", I
     )
     /** Masked digits straight after "credited to" / "debited from", with no "a/c" word: "credited to XXXX3954". */
     private val OWN_MASKED = Regex(
@@ -42,7 +46,7 @@ object AlertParser {
     /** Words that mark the account named after them as the other party's, not the user's. */
     private val OTHER_PARTY = Regex("""\b(sender|senders|sender's|remitter|beneficiary|payee|receiver|counterparty)\W*$""", I)
     private val REF = Regex(
-        """(?:ref(?:erence)?(?:\s*no)?|refno|utr|rrn|txn\s*id|upi)[\s.:#\-]*(\d{8,})""", I
+        """(?:ref(?:erence)?(?:\s*(?:no\.?|number))?(?:\s+is)?|refno|utr|rrn|txn\s*id|upi)[\s.:#\-]*(\d{8,})""", I
     )
     private val DEBIT = Regex("""\b(debited|spent|paid|withdrawn|sent|purchase|deducted|txn of|txn amt|transaction of|dr)\b""", I)
     private val CREDIT = Regex("""\b(credited|received|deposited|refund(?:ed)?|reversed|cr)\b""", I)
@@ -77,13 +81,68 @@ object AlertParser {
         "AUBANK" to "AU Bank", "RBL" to "RBL", "PAYTM" to "Paytm", "AMEX" to "Amex", "SCB" to "StanChart",
         "CITI" to "Citi", "HSBC" to "HSBC", "ONECARD" to "OneCard", "IOB" to "IOB", "UCO" to "UCO",
         "BOI" to "Bank of India", "CENTBK" to "Central Bank", "DBS" to "DBS", "JUPITER" to "Jupiter", "PHONEPE" to "PhonePe", "PHONPE" to "PhonePe",
+        "CHASE" to "Chase", "BOFA" to "Bank of America", "BANK OF AMERICA" to "Bank of America",
+        "WELLS FARGO" to "Wells Fargo", "CAPITAL ONE" to "Capital One", "DISCOVER" to "Discover",
+        "REVOLUT" to "Revolut", "WISE" to "Wise", "MONZO" to "Monzo", "BARCLAYS" to "Barclays",
+        "VENMO" to "Venmo", "ZELLE" to "Zelle", "PAYPAL" to "PayPal", "APPLE CARD" to "Apple Card",
+        "EMIRATES NBD" to "Emirates NBD", "ADCB" to "ADCB", "SCHWAB" to "Schwab",
     )
+
+    private fun amountRegex(extraCurrencies: List<CurrencySpec>): Regex {
+        val extras = extraCurrencies.filter { it.custom }
+        if (extras.isEmpty()) return AMOUNT
+        val tokens = buildList {
+            add("rs\\.?")
+            add("inr")
+            add("₹")
+            add("us\\$")
+            add("usd")
+            add("\\$")
+            extras.forEach { c ->
+                add(Regex.escape(c.code))
+                if (c.symbol.isNotBlank() && !c.symbol.equals(c.code, ignoreCase = true)) {
+                    add(Regex.escape(c.symbol))
+                }
+            }
+        }.sortedByDescending { it.length }.joinToString("|")
+        return Regex("""(?<![A-Za-z])($tokens)\s*$NUM""", I)
+    }
+
+    private fun balanceRegex(extraCurrencies: List<CurrencySpec>): Regex {
+        val extras = extraCurrencies.filter { it.custom }
+        if (extras.isEmpty()) return BALANCE
+        val tokens = buildList {
+            add("rs\\.?"); add("inr"); add("₹"); add("us\\$"); add("usd"); add("\\$")
+            extras.forEach { c ->
+                add(Regex.escape(c.code))
+                if (c.symbol.isNotBlank()) add(Regex.escape(c.symbol))
+            }
+        }.sortedByDescending { it.length }.joinToString("|")
+        return Regex("""\bbal(?:ance)?\.?\s*(?:is|:|-)?\s*(?:$tokens)?\s*$NUM""", I)
+    }
+
+    private fun currencyFromPrefix(prefix: String, extraCurrencies: List<CurrencySpec>): String {
+        val p = prefix.trim().lowercase(Locale.ENGLISH)
+        return when {
+            p == "₹" || p == "inr" || p == "rs" || p == "rs." -> CurrencySpec.INR.code
+            p == "$" || p == "us$" || p == "usd" -> CurrencySpec.USD.code
+            else -> extraCurrencies.firstOrNull {
+                it.code.equals(p, ignoreCase = true) || it.symbol.equals(p, ignoreCase = true)
+            }?.code ?: CurrencySpec.INR.code
+        }
+    }
+
+    /** Detects the most likely currency workspace for an alert body (used for missed alerts). */
+    fun detectCurrency(body: String, extraCurrencies: List<CurrencySpec> = emptyList()): String {
+        val m = amountRegex(extraCurrencies).find(body) ?: return CurrencySpec.INR.code
+        return currencyFromPrefix(m.groupValues[1], extraCurrencies)
+    }
 
     /** Bank alerts come from alphanumeric sender IDs (e.g. "VM-HDFCBK"), never from phone numbers. */
     fun isAlertSender(sender: String?): Boolean =
         sender != null && sender.count { it.isLetter() } >= 3
 
-    fun parse(sender: String?, body: String): ParsedAlert? {
+    fun parse(sender: String?, body: String, extraCurrencies: List<CurrencySpec> = emptyList()): ParsedAlert? {
         val text = body.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         val lower = text.lowercase()
         val strong = STRONG.containsMatchIn(text)
@@ -92,11 +151,19 @@ object AlertParser {
         if (NOT_A_TXN.any { it in lower }) return null
         if (!strong && PROMO.any { it in lower }) return null
 
-        val balanceMatch = BALANCE.find(text)
-        val amountMatch = AMOUNT.findAll(text).firstOrNull { m ->
+        val balRe = balanceRegex(extraCurrencies)
+        val amtRe = amountRegex(extraCurrencies)
+        val balanceMatch = balRe.find(text)
+        val prefixedMatch = amtRe.findAll(text).firstOrNull { m ->
             balanceMatch == null || m.range.first !in balanceMatch.range
-        } ?: AMOUNT_BARE.find(text) ?: return null
-        val amount = amountMatch.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
+        }
+        val bareMatch = if (prefixedMatch == null) AMOUNT_BARE.find(text) else null
+        val (amountStr, currency) = when {
+            prefixedMatch != null -> prefixedMatch.groupValues[2] to currencyFromPrefix(prefixedMatch.groupValues[1], extraCurrencies)
+            bareMatch != null -> bareMatch.groupValues[1] to CurrencySpec.INR.code
+            else -> return null
+        }
+        val amount = amountStr.replace(",", "").toDoubleOrNull() ?: return null
         if (amount <= 0.0) return null
 
         val bank = bankOf(sender) ?: bankOf(text)
@@ -134,7 +201,7 @@ object AlertParser {
             else -> party(text, type) ?: bank ?: "Unknown"
         }
         val paysCard = type == TxnType.EXPENSE && !isCreditCard && CARD_BILL.matches(merchant)
-        return ParsedAlert(amount, type, merchant, last4, isCreditCard, bank, refNo, balance, cardPayment, paysCard)
+        return ParsedAlert(amount, type, merchant, last4, isCreditCard, bank, refNo, balance, cardPayment, paysCard, currency)
     }
 
     /**
@@ -143,19 +210,22 @@ object AlertParser {
      * amount that could be found. Messages [parse] rejects on purpose (OTPs, reminders, requests,
      * failures, promotions) are not "missed".
      */
-    fun looksMissed(sender: String?, body: String): Boolean {
+    fun looksMissed(sender: String?, body: String, extraCurrencies: List<CurrencySpec> = emptyList()): Boolean {
         val text = body.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         val lower = text.lowercase()
         val strong = STRONG.containsMatchIn(text)
         if (OTP.containsMatchIn(text) || NOT_A_TXN.any { it in lower } || PROMO.any { it in lower }) return false
-        if (parse(sender, body) != null) return false
-        val hasAmount = AMOUNT.containsMatchIn(text) || AMOUNT_BARE.containsMatchIn(text)
+        if (parse(sender, body, extraCurrencies) != null) return false
+        val hasAmount = amountRegex(extraCurrencies).containsMatchIn(text) || AMOUNT_BARE.containsMatchIn(text)
         return (strong && !hasAmount) || (hasAmount && ACCOUNT.containsMatchIn(text))
     }
 
-    /** The first rupee amount mentioned, for pre-filling a transaction the user adds from an unread alert. */
-    fun firstAmount(body: String): Double? =
-        (AMOUNT.find(body) ?: AMOUNT_BARE.find(body))?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()
+    /** The first amount mentioned, for pre-filling a transaction the user adds from an unread alert. */
+    fun firstAmount(body: String, extraCurrencies: List<CurrencySpec> = emptyList()): Double? {
+        val m = amountRegex(extraCurrencies).find(body)
+        if (m != null) return m.groupValues[2].replace(",", "").toDoubleOrNull()
+        return AMOUNT_BARE.find(body)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()
+    }
 
     /** Whether the text names a bank or card issuer the app knows. */
     fun mentionsBank(text: String?): Boolean = bankOf(text) != null

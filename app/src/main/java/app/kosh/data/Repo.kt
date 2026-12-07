@@ -4,6 +4,8 @@ import androidx.room.withTransaction
 import app.kosh.capture.AlertParser
 import app.kosh.capture.Categorizer
 import app.kosh.capture.ParsedAlert
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -11,8 +13,10 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 /** [proofDir] is where proof pictures attached to transactions are kept (see [Txn.photo]). */
-class Repo(private val db: KoshDb, val proofDir: File? = null) {
+class Repo(internal val db: KoshDb, val proofDir: File? = null) {
     val dao: KoshDao = db.dao()
+    /** Serializes live SMS + notification captures arriving at the same instant. */
+    private val ingestLock = Mutex()
 
     suspend fun seed() {
         if (dao.categoryCount() > 0) return
@@ -25,7 +29,7 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
      * Stores a parsed bank alert unless the payment is already known (see [Dedup]).
      * Returns true if a transaction was added.
      */
-    suspend fun ingest(p: ParsedAlert, ts: Long, source: Source, raw: String): Boolean = db.withTransaction {
+    suspend fun ingest(p: ParsedAlert, ts: Long, source: Source, raw: String): Boolean = ingestLock.withLock { db.withTransaction {
         val known = p.last4?.let { findAccount(it) } ?: findByIssuer(p)
         val span = 36 * 3_600_000L
         val around = dao.between(ts - span, ts + span)
@@ -47,12 +51,30 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
             return@withTransaction false
         }
 
+        // The second half of a credit-card bill payment (bank debit + card issuer's payment-received alert):
+        // join both halves into a single Bank → Card transfer.
+        val billPair = Dedup.cardBillPair(p, ts, known?.id, around)
+        if (billPair != null && known != null) {
+            val latest = ts >= (dao.latestFor(known.id) ?: 0L)
+            dao.put(
+                if (p.cardPayment) billPair.copy(toAccountId = known.id, altText = raw, refNo = billPair.refNo ?: p.refNo)
+                else billPair.copy(accountId = known.id, amount = p.amount, altText = raw, refNo = billPair.refNo ?: p.refNo)
+            )
+            if (latest && p.balance != null && known.type != AccountType.CREDIT_CARD) {
+                dao.put(known.copy(openingBalance = p.balance - dao.movement(known.id)))
+            }
+            return@withTransaction false
+        }
+
         when (val r = Dedup.check(p, ts, source, raw, known?.id, sameAmount, sameRef.isNotEmpty(), around = around)) {
             Dedup.Result.Duplicate -> return@withTransaction false
             is Dedup.Result.Absorb -> {
                 val t = r.into
                 dao.put(
-                    if (r.asSecondAlert) t.copy(altText = raw, refNo = t.refNo ?: p.refNo)
+                    if (r.asSecondAlert) t.copy(
+                        altText = raw, refNo = t.refNo ?: p.refNo,
+                        accountId = t.accountId ?: known?.id?.takeIf { t.type != TxnType.TRANSFER },
+                    )
                     // A hand-entered or imported transaction gains the alert as its source message.
                     else t.copy(
                         rawText = raw, refNo = t.refNo ?: p.refNo,
@@ -98,7 +120,7 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
             dao.put(account.copy(openingBalance = p.balance - dao.movement(account.id)))
         }
         true
-    }
+    } }
 
     private suspend fun findAccount(last4: String): Account? = dao.accountsNow().firstOrNull { a ->
         val l = a.last4
@@ -144,32 +166,28 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
     }
 
     /**
-     * Creates this month's (and any missed months') transactions for everything that repeats monthly.
+     * Creates any due transactions for active recurring rules (weekly, monthly, quarterly, or yearly).
      * Returns how many were created. Safe to call as often as you like.
      */
     suspend fun postRecurring(today: LocalDate = LocalDate.now()): Int = db.withTransaction {
         var created = 0
         val zone = ZoneId.systemDefault()
-        val current = java.time.YearMonth.from(today)
         for (r in dao.recurringNow()) {
-            var last = r.lastPosted?.let { runCatching { java.time.YearMonth.parse(it) }.getOrNull() } ?: current.minusMonths(1)
-            var next = last.plusMonths(1)
-            var guard = 0
-            while (next <= current && guard++ < 24) {
-                val date = next.atDay(minOf(r.dayOfMonth, next.lengthOfMonth()))
-                if (date > today) break
+            if (r.paused) continue
+            val due = RecurringSchedule.dueDates(r, today)
+            if (due.isEmpty()) continue
+            for (date in due) {
                 dao.put(
                     Txn(
                         amount = r.amount, type = r.type, accountId = r.accountId, toAccountId = r.toAccountId,
                         category = r.category, note = r.note, personId = r.personId, holdingId = r.holdingId,
+                        recurringId = r.id,
                         timestamp = date.atTime(9, 0).atZone(zone).toInstant().toEpochMilli(),
                     )
                 )
-                last = next
-                next = next.plusMonths(1)
                 created++
             }
-            if (last.toString() != r.lastPosted) dao.put(r.copy(lastPosted = last.toString()))
+            dao.put(r.copy(lastPosted = due.last().toString()))
         }
         created
     }
@@ -343,10 +361,39 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
         dao.delete(drop)
     }
 
+    /** Replaces [previous] (if any) with multiple split transactions in one atomic write, preserving alert metadata on the first piece so SMS re-scans never re-import it. */
+    suspend fun saveSplit(parts: List<Txn>, previous: Txn?) = db.withTransaction {
+        if (parts.isEmpty()) return@withTransaction
+        val first = parts.first().copy(
+            id = previous?.id ?: 0L,
+            reviewed = true,
+            source = previous?.source ?: parts.first().source,
+            rawText = previous?.rawText ?: parts.first().rawText,
+            altText = previous?.altText ?: parts.first().altText,
+            refNo = previous?.refNo ?: parts.first().refNo,
+            photo = previous?.photo ?: parts.first().photo,
+            syncId = previous?.syncId ?: parts.first().syncId,
+        )
+        dao.put(first)
+        parts.drop(1).forEach { p ->
+            dao.put(p.copy(id = 0L, reviewed = true, rawText = null, altText = null, refNo = null, photo = null, syncId = newSyncId()))
+        }
+    }
+
     /** Deletes a transaction along with its proof picture. */
     suspend fun deleteTxn(t: Txn) {
         dao.delete(t)
         t.photo?.let { deletePhoto(it) }
+    }
+
+    /** Deletes a transaction row while keeping its proof photo intact until any Undo window closes. */
+    suspend fun removeTxnKeepPhoto(t: Txn) {
+        dao.delete(t)
+    }
+
+    /** Removes a proof photo file if no transaction references it anymore. */
+    suspend fun cleanupUnusedPhoto(name: String) {
+        if (name !in dao.photosNow()) deletePhoto(name)
     }
 
     // ------------------------------------------------------------------ proof pictures
@@ -391,7 +438,10 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
 
     // ------------------------------------------------------------------ backup / import
 
-    suspend fun exportJson(): String = Backup.write(
+    suspend fun exportJson(): String = Backup.write(exportContent())
+
+    /** Everything in this currency's database, with its proof pictures. */
+    suspend fun exportContent(): BackupContent = (
         BackupContent(
             accounts = dao.accountsNow(), txns = dao.txnsNow(), categories = dao.categoriesNow(), holdings = dao.holdingsNow(),
             people = dao.peopleNow(), rules = dao.rulesNow(), recurring = dao.recurringNow(), points = dao.pointsNow(),
@@ -425,8 +475,10 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
      * balance and transaction twice. The tables are emptied first, so everything keeps the id it had when it
      * was saved and all links between accounts, transactions, people and investments stay as they were.
      */
-    private suspend fun importKosh(root: JSONObject): String {
-        val c = Backup.read(root)
+    private suspend fun importKosh(root: JSONObject): String = restore(Backup.read(root))
+
+    /** Replaces everything in this currency's database with [c]. */
+    suspend fun restore(c: BackupContent): String {
         db.withTransaction {
             wipe()
             c.categories.forEach { dao.put(it) }
@@ -641,6 +693,48 @@ class Repo(private val db: KoshDb, val proofDir: File? = null) {
             append("Imported $added transactions, $newAccounts accounts, $newHoldings investments")
             if (skipped > 0) append(" ($skipped already here)")
             if (filledIn > 0) append(", details added to $filledIn investments")
+        }
+    }
+
+    /**
+     * Applies rows parsed from an investments Excel/CSV spreadsheet.
+     * Matching IDs are updated in place (preserving linked transactions via [Txn.holdingId]);
+     * rows with no matching ID are inserted as new holdings.
+     */
+    suspend fun applyHoldingsImport(rows: List<HoldingsExcel.ParsedRow>): String = db.withTransaction {
+        val existingIds = dao.holdingsNow().map { it.id }.toSet()
+        val deltas = HashMap<Long, Double>()
+        for (t in dao.txnsNow()) {
+            val hid = t.holdingId ?: continue
+            if (t.type != TxnType.TRANSFER) continue
+            deltas[hid] = (deltas[hid] ?: 0.0) + if (t.category == Special.REDEEM) -t.amount else t.amount
+        }
+
+        var updated = 0
+        var added = 0
+        for (row in rows) {
+            val h = row.holding
+            val id = row.existingId?.takeIf { it in existingIds }
+            if (id != null) {
+                val linked = deltas[id] ?: 0.0
+                dao.put(
+                    h.copy(
+                        id = id,
+                        invested = if (h.kind.liability) h.invested else h.invested - linked,
+                        currentValue = if (h.kind.liability) h.currentValue + linked else h.currentValue - linked,
+                    )
+                )
+                updated++
+            } else {
+                dao.put(h.copy(id = 0L))
+                added++
+            }
+        }
+        when {
+            updated > 0 && added > 0 -> "Updated $updated and added $added investments"
+            updated > 0 -> "Updated $updated ${if (updated == 1) "investment" else "investments"}"
+            added > 0 -> "Added $added ${if (added == 1) "investment" else "investments"}"
+            else -> "No changes made"
         }
     }
 

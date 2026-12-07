@@ -4,12 +4,16 @@ import app.kosh.data.Account
 import app.kosh.data.AccountType
 import app.kosh.data.AppData
 import app.kosh.data.BudgetStatus
+import app.kosh.data.Cadence
 import app.kosh.data.Category
 import app.kosh.data.Dedup
 import app.kosh.data.Forecast
 import app.kosh.data.Holding
 import app.kosh.data.HoldingKind
+import app.kosh.data.HoldingMath
 import app.kosh.data.Person
+import app.kosh.data.Recurring
+import app.kosh.data.RecurringSchedule
 import app.kosh.data.Source
 import app.kosh.data.Special
 import app.kosh.data.Txn
@@ -180,5 +184,59 @@ class ForecastTest {
         val salary = income(28_000.0, LocalDate.of(2026, 11, 5))                // money in, not out
         val found = Dedup.candidates(captured, listOf(captured, rent, older, other, taken, salary))
         assertEquals(listOf(rent.id), found.map { it.id })
+    }
+
+    @Test fun refundLinkedToCategoryOffsetsSpendWithoutInflatingIncome() {
+        val month = java.time.YearMonth.of(2026, 11)
+        val jacket = spend(4_000.0, LocalDate.of(2026, 11, 4), "Shopping")
+        val refund = Txn(id = nextId++, amount = 4_000.0, type = TxnType.INCOME, accountId = 1, category = "Refund", refundFor = "Shopping", timestamp = at(LocalDate.of(2026, 11, 8)))
+        val d = data(listOf(jacket, refund))
+        assertEquals(0.0, d.spent(month), 0.01)
+        assertEquals(0.0, d.earned(month), 0.01)
+        assertTrue(d.byCategory(month).isEmpty())
+        assertEquals(100_000.0, d.balance(bank), 0.01)
+    }
+
+    @Test fun loanEmiTransferReducesLoanOutstandingAndKeepsNetWorthNeutral() {
+        val loan = Holding(id = 10, name = "Home loan", kind = HoldingKind.LOAN, invested = 500_000.0, currentValue = 400_000.0, rate = 8.5)
+        val emi = Txn(id = nextId++, amount = 25_000.0, type = TxnType.TRANSFER, accountId = 1, holdingId = 10, category = Special.LOAN_EMI, timestamp = at(LocalDate.of(2026, 11, 5)))
+        val d = AppData(accounts = listOf(bank), txns = listOf(emi), storedHoldings = listOf(loan), loaded = true)
+        assertEquals(75_000.0, d.balance(bank), 0.01)
+        assertEquals(375_000.0, d.holdings.single().currentValue, 0.01)
+        assertEquals(-300_000.0, d.netWorth, 0.01) // same as 100k - 400k before EMI
+    }
+
+    @Test fun oneOffTagDoesNotInflateFutureProjections() {
+        val txns = listOf(
+            spend(2_000.0, LocalDate.of(2026, 9, 20), "Shopping"),
+            spend(2_000.0, LocalDate.of(2026, 10, 20), "Shopping"),
+            spend(90_000.0, LocalDate.of(2026, 10, 22), "Shopping").copy(tags = "one-off"),
+            spend(1_000.0, LocalDate.of(2026, 11, 5), "Shopping"),
+        )
+        val line = Forecast.budgets(data(txns, listOf(Category("Shopping", "🛍️", budget = 5_000.0))), today).single()
+        // Without the #one-off ₹90,000 purchase, rest-of-month projection is 2,000 -> total 3,000.
+        assertEquals(3_000.0, line.projected, 0.01)
+        assertEquals(BudgetStatus.ON_TRACK, line.status)
+    }
+
+    @Test fun recurringCadencesAndPause() {
+        val weekly = Recurring(id = 1, amount = 500.0, type = TxnType.EXPENSE, category = "Food", dayOfMonth = 1, cadence = Cadence.WEEKLY, lastPosted = "2026-11-02")
+        assertEquals(listOf(LocalDate.of(2026, 11, 9)), RecurringSchedule.dueDates(weekly, LocalDate.of(2026, 11, 15)))
+        assertTrue(RecurringSchedule.dueDates(weekly.copy(paused = true), LocalDate.of(2026, 11, 15)).isEmpty())
+
+        val quarterly = Recurring(id = 2, amount = 3_000.0, type = TxnType.EXPENSE, category = "Bills", dayOfMonth = 10, cadence = Cadence.QUARTERLY, lastPosted = "2026-08-10")
+        assertEquals(listOf(LocalDate.of(2026, 11, 10)), RecurringSchedule.dueDates(quarterly, LocalDate.of(2026, 11, 15)))
+
+        val yearly = Recurring(id = 3, amount = 12_000.0, type = TxnType.EXPENSE, category = "Health", dayOfMonth = 1, cadence = Cadence.YEARLY, lastPosted = "2025-11-01")
+        assertEquals(listOf(LocalDate.of(2026, 11, 1)), RecurringSchedule.dueDates(yearly, LocalDate.of(2026, 11, 15)))
+    }
+
+    @Test fun fdAccruedValueCompoundsQuarterly() {
+        val v = HoldingMath.accruedValue(
+            kind = HoldingKind.FD, invested = 100_000.0, ratePercent = 8.0,
+            startDate = LocalDate.of(2025, 11, 15), today = LocalDate.of(2026, 11, 15),
+        )!!
+        // 1,00,000 at 8% quarterly for 1 year ≈ 1,08,243
+        assertTrue("expected ~108243, got $v", v in 108_150.0..108_350.0)
     }
 }

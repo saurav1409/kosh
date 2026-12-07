@@ -1,0 +1,33 @@
+{
+  "firestore": {
+    "rules": "firestore.rules"
+  },
+  "hosting": {
+    "public": "web/dist",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  },
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Kosh",
+        "supportEmail": "saurav.das16011991@gmail.com",
+        "authorizedRedirectUris": [
+          "https://moneymatetracked.firebaseapp.com/__/auth/handler",
+          "https://moneymatetracked.web.app/__/auth/handler",
+          "http://localhost:5173"
+        ]
+      }
+    }
+  }
+}

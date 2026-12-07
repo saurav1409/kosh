@@ -18,6 +18,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import app.kosh.capture.SmsScanner
 import app.kosh.data.AppData
 import app.kosh.data.Reminders
 import app.kosh.data.Repo
@@ -103,9 +104,10 @@ class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWork
     override suspend fun doWork(): Result {
         val app = applicationContext as KoshApp
         return runCatching {
-            app.repo.postRecurring()
+            app.allCurrencies.value.forEach { app.repoFor(it.code).postRecurring() }
+            SmsScanner.catchUp(app)
             Notifier.run(app, app.repo)
-            AutoBackup.run(app, app.repo)
+            AutoBackup.run(app)
             KoshWidget.refresh(app)
             Result.success()
         }.getOrElse { Result.retry() }
@@ -144,6 +146,12 @@ class KoshWidget : AppWidgetProvider() {
         private fun ids(context: Context, widget: Class<*>): IntArray =
             AppWidgetManager.getInstance(context).getAppWidgetIds(ComponentName(context, widget))
 
+        /** With App Lock on, home-screen widgets show no amounts: anyone holding the phone can see the home screen. */
+        private fun hidden(context: Context) =
+            context.getSharedPreferences("kosh", Context.MODE_PRIVATE).getBoolean("applock", false)
+
+        private fun shown(context: Context, v: Double) = if (hidden(context)) "••••" else money(Math.rint(v))
+
         /** Draws the widget from data already in hand (used when the app itself has just loaded or changed it). */
         fun render(context: Context, data: AppData) {
             if (ids(context, BudgetWidget::class.java).isNotEmpty()) renderBudget(context, data)
@@ -151,9 +159,9 @@ class KoshWidget : AppWidgetProvider() {
             val today = LocalDate.now()
             val spentToday = data.txns.sumOf { if (it.type == TxnType.EXPENSE && it.date() == today) it.amount else 0.0 }
             val views = RemoteViews(context.packageName, R.layout.widget).apply {
-                setTextViewText(R.id.widget_networth, money(Math.rint(data.netWorth)))
-                setTextViewText(R.id.widget_today, money(Math.rint(spentToday)))
-                setTextViewText(R.id.widget_month, money(Math.rint(data.spent(YearMonth.from(today)))))
+                setTextViewText(R.id.widget_networth, shown(context, data.netWorth))
+                setTextViewText(R.id.widget_today, shown(context, spentToday))
+                setTextViewText(R.id.widget_month, shown(context, data.spent(YearMonth.from(today))))
                 setOnClickPendingIntent(R.id.widget_root, openApp(context))
                 setOnClickPendingIntent(R.id.widget_add, openApp(context, add = true))
             }
@@ -164,8 +172,12 @@ class KoshWidget : AppWidgetProvider() {
         private fun renderBudget(context: Context, data: AppData) {
             val line = app.kosh.data.Forecast.overall(data)
             val views = RemoteViews(context.packageName, R.layout.widget_budget).apply {
-                setTextViewText(R.id.budget_balance, money(Math.rint(data.cashAndBank)))
-                if (line == null) {
+                setTextViewText(R.id.budget_balance, shown(context, data.cashAndBank))
+                if (hidden(context)) {
+                    setTextViewText(R.id.budget_spent, "Kosh is locked")
+                    setTextViewText(R.id.budget_status, "Open the app to see your budget")
+                    setProgressBar(R.id.budget_bar, 100, 0, false)
+                } else if (line == null) {
                     setTextViewText(R.id.budget_spent, money(Math.rint(data.spent(YearMonth.now()))) + " spent this month")
                     setTextViewText(R.id.budget_status, "Set a budget in the app to track it here")
                     setProgressBar(R.id.budget_bar, 100, 0, false)

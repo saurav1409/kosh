@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and newer: the same exclusions as backup_rules.xml, for cloud backup and device-to-device moves. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="kosh_vault.json" />
+        <exclude domain="file" path="sync/" />
+        <exclude domain="sharedpref" path="vault_keys.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="kosh_vault.json" />
+        <exclude domain="file" path="sync/" />
+        <exclude domain="sharedpref" path="vault_keys.xml" />
+    </device-transfer>
+</data-extraction-rules>

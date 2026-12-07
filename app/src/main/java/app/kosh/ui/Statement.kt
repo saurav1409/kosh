@@ -1,14 +1,18 @@
 package app.kosh.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -151,9 +155,9 @@ fun StatementScreen(
                 Panel(Modifier.fillMaxWidth()) {
                     Label(listOfNotNull(account.type.label, account.last4?.let { "••$it" }, cycleDay?.let { "Statement on day $it" }).joinToString(" · "))
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (card) money(kotlin.math.abs(current)) else money(current),
-                        style = MaterialTheme.typography.displaySmall, maxLines = 1,
+                    FittedText(
+                        if (card) moneyUi(kotlin.math.abs(current)) else moneyUi(current),
+                        style = MaterialTheme.typography.displaySmall,
                         color = if (card && current < -0.004) K.neg else K.text,
                     )
                     Text(
@@ -171,11 +175,11 @@ fun StatementScreen(
                         Spacer(Modifier.height(8.dp))
                         Row {
                             Text(
-                                "${(used * 100).roundToInt()}% of ${money(limit)} limit used",
+                                "${(used * 100).roundToInt()}% of ${moneyUi(limit)} limit used",
                                 Modifier.weight(1f), color = tone, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium,
                             )
                             Text(
-                                if (owed <= limit) "${money(limit - owed)} left" else "${money(owed - limit)} over",
+                                if (owed <= limit) "${moneyUi(limit - owed)} left" else "${moneyUi(owed - limit)} over",
                                 color = if (owed <= limit) K.dim else K.neg, style = MaterialTheme.typography.bodyMedium,
                             )
                         }
@@ -202,11 +206,11 @@ fun StatementScreen(
                     if (!allTime) {
                         if (cycleDay == null) MonthSwitcher(month, { month = it })
                         else Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { month = month.minusMonths(1) }, modifier = Modifier.size(36.dp)) {
+                            IconButton(onClick = { month = month.minusMonths(1) }, modifier = Modifier.size(44.dp)) {
                                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Previous cycle", tint = K.text)
                             }
                             Text("${from.format(dayMonFmt)} – ${to.format(dayMonFmt)}", style = MaterialTheme.typography.titleSmall, maxLines = 1)
-                            IconButton(onClick = { month = month.plusMonths(1) }, enabled = month < latest, modifier = Modifier.size(36.dp)) {
+                            IconButton(onClick = { month = month.plusMonths(1) }, enabled = month < latest, modifier = Modifier.size(44.dp)) {
                                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Next cycle", tint = if (month < latest) K.text else K.line)
                             }
                         }
@@ -214,14 +218,14 @@ fun StatementScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 Panel(padding = 16.dp) {
-                    Row {
-                        Sum("Money in", "+" + money(moneyIn), K.pos, Modifier.weight(1f))
-                        Sum("Money out", "−" + money(moneyOut), K.text, Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Sum("Money in", "+" + moneyUi(moneyIn), K.pos, Modifier.weight(1f))
+                        Sum("Money out", "−" + moneyUi(moneyOut), K.text, Modifier.weight(1f))
                         Sum("Transactions", "${shown.size}", K.text, Modifier.weight(0.8f))
                     }
                 }
                 Spacer(Modifier.height(16.dp))
-                Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Label("Date", Modifier.width(52.dp))
                     Label("Details", Modifier.weight(1f))
                     Text(
@@ -230,19 +234,21 @@ fun StatementScreen(
                         modifier = Modifier.clickable { newestFirst = !newestFirst }.padding(vertical = 6.dp, horizontal = 4.dp),
                     )
                 }
-                Spacer(Modifier.height(4.dp))
-                Divider()
-                if (newestFirst) Edge("Closing balance", closing) else Edge("Opening balance", opening)
+                Spacer(Modifier.height(6.dp))
+                if (newestFirst) Edge("Closing balance", closing, top = true) else Edge("Opening balance", opening, top = true)
             }
             if (shown.isEmpty()) item {
-                EmptyNote(if (allTime) "No transactions in this account yet." else if (cycleDay != null) "No transactions in this billing cycle." else "No transactions in this month.")
-                Divider()
+                LedgerBand(showDivider = false) {
+                    EmptyNote(if (allTime) "No transactions in this account yet." else if (cycleDay != null) "No transactions in this billing cycle." else "No transactions in this month.")
+                }
             }
-            items(if (newestFirst) shown.asReversed() else shown, key = { it.t.id }) { line ->
-                StatementRow(line, accountId, data, allTime) { onTxn(line.t) }
-                Divider()
+            val ordered = if (newestFirst) shown.asReversed() else shown
+            itemsIndexed(ordered, key = { _, line -> line.t.id }) { idx, line ->
+                LedgerBand(showDivider = idx < ordered.lastIndex) {
+                    StatementRow(line, accountId, data, allTime) { onTxn(line.t) }
+                }
             }
-            item { if (newestFirst) Edge("Opening balance", opening) else Edge("Closing balance", closing) }
+            item { if (newestFirst) Edge("Opening balance", opening, top = false) else Edge("Closing balance", closing, top = false) }
         }
     }
     if (editing) AccountSheet(account, card, data, { editing = false }, run)
@@ -272,7 +278,7 @@ private fun PaymentSheet(card: Account, data: AppData, close: () -> Unit, run: (
             else "A payment is not counted as spending.",
             color = K.dim, style = MaterialTheme.typography.bodyMedium,
         )
-        Field("Amount paid", amount, { amount = it }, number = true, prefix = "₹")
+        Field("Amount paid", amount, { amount = it }, number = true, prefix = LocalCurrency.current.symbol)
         if (sources.isNotEmpty()) {
             Label("Paid from")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -399,18 +405,45 @@ private fun Sum(label: String, value: String, color: Color, modifier: Modifier) 
     Column(modifier) {
         Label(label)
         Spacer(Modifier.height(3.dp))
-        Text(value, style = MaterialTheme.typography.titleMedium.merge(MoneyStyle), color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        FittedText(value, style = MaterialTheme.typography.titleMedium.merge(MoneyStyle), color = color)
     }
 }
 
-/** The opening / closing balance line that brackets the statement. */
+/** The rounded opening / closing balance cap that brackets the statement card. */
 @Composable
-private fun Edge(label: String, value: Double) {
-    Row(Modifier.fillMaxWidth().background(K.surfaceHi).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun Edge(label: String, value: Double, top: Boolean) {
+    val shape = if (top) RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp) else RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp)
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(shape)
+            .background(K.surfaceHi)
+            .border(1.dp, K.line, shape)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(label, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-        Text(money(value), style = MaterialTheme.typography.bodyLarge.merge(MoneyStyle), fontWeight = FontWeight.SemiBold)
+        Text(moneyUi(value), style = MaterialTheme.typography.bodyLarge.merge(MoneyStyle), fontWeight = FontWeight.SemiBold)
     }
-    Divider()
+}
+
+/** One lazy slice of the statement card body, keeping side borders continuous without breaking virtualization. */
+@Composable
+private fun LedgerBand(showDivider: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    val border = K.line
+    Column(
+        Modifier.fillMaxWidth()
+            .background(K.surface)
+            .drawBehind {
+                val stroke = 1.dp.toPx()
+                val half = stroke / 2f
+                drawLine(border, Offset(half, 0f), Offset(half, size.height), stroke)
+                drawLine(border, Offset(size.width - half, 0f), Offset(size.width - half, size.height), stroke)
+            }
+            .padding(horizontal = 16.dp),
+    ) {
+        content()
+        if (showDivider) Divider()
+    }
 }
 
 @Composable
@@ -435,7 +468,7 @@ private fun StatementRow(line: Line, accountId: Long, data: AppData, showYear: B
     ).joinToString(" · ")
 
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 11.dp),
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.width(52.dp)) {
@@ -449,10 +482,10 @@ private fun StatementRow(line: Line, accountId: Long, data: AppData, showYear: B
         Spacer(Modifier.width(10.dp))
         Column(horizontalAlignment = Alignment.End) {
             Text(
-                (if (line.delta >= 0) "+" else "−") + money(kotlin.math.abs(line.delta)),
+                (if (line.delta >= 0) "+" else "−") + moneyUi(kotlin.math.abs(line.delta)),
                 style = MaterialTheme.typography.bodyLarge.merge(MoneyStyle), color = if (line.delta >= 0) K.pos else K.text,
             )
-            Text(money(line.balance), color = K.dim, style = MaterialTheme.typography.bodySmall.merge(MoneyStyle))
+            Text(moneyUi(line.balance), color = K.dim, style = MaterialTheme.typography.bodySmall.merge(MoneyStyle))
         }
     }
 }

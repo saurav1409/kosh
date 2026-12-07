@@ -1,15 +1,29 @@
 package app.kosh.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -30,7 +44,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.KeyboardType
 import app.kosh.data.TxnType
 import app.kosh.data.AppData
@@ -49,17 +65,24 @@ fun HomeScreen(
     pad: PaddingValues,
     smsOn: Boolean,
     onEnableSms: () -> Unit,
+    discreet: Boolean,
+    onToggleDiscreet: () -> Unit,
     onReview: () -> Unit,
     onSettings: () -> Unit,
+    onVault: () -> Unit = {},
     onSeeAll: () -> Unit,
     onInsights: () -> Unit,
+    onBudgets: () -> Unit,
     onNetWorth: () -> Unit,
     onQuickAdd: (Double, String) -> Unit,
     onTxn: (Txn) -> Unit,
+    onCurrency: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val month = YearMonth.now()
     val monthName = month.month.getDisplayName(TextStyle.FULL, Locale.ENGLISH)
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(
             start = 20.dp, end = 20.dp,
             top = pad.calculateTopPadding() + 10.dp, bottom = pad.calculateBottomPadding() + 24.dp,
@@ -75,6 +98,31 @@ fun HomeScreen(
                         color = K.dim, style = MaterialTheme.typography.bodyMedium,
                     )
                     Text("Your money", style = MaterialTheme.typography.headlineSmall)
+                }
+                val cur = LocalCurrency.current
+                Box(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(K.surfaceHi)
+                        .border(1.dp, K.line, CircleShape)
+                        .clickable(onClick = onCurrency)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "${cur.symbol} ${cur.code} ▾",
+                        color = K.text,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                IconButton(onClick = onVault) { Icon(Icons.Rounded.Lock, "Secure Vault", tint = K.dim) }
+                IconButton(onClick = onToggleDiscreet) {
+                    Icon(
+                        if (discreet) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        if (discreet) "Show amounts" else "Hide amounts",
+                        tint = if (discreet) K.accent else K.dim,
+                    )
                 }
                 IconButton(onClick = onSettings) { Icon(Icons.Rounded.Settings, "Settings", tint = K.dim) }
             }
@@ -130,28 +178,28 @@ fun HomeScreen(
                 Panel(Modifier.weight(1f), padding = 16.dp) {
                     Label("Spent · ${monthName.take(3)}")
                     Spacer(Modifier.height(6.dp))
-                    Text(money(spent), style = MaterialTheme.typography.titleLarge.merge(MoneyStyle), maxLines = 1)
+                    AnimatedMoney(spent, style = MaterialTheme.typography.titleLarge.merge(MoneyStyle))
                     val last = data.spent(month.minusMonths(1))
                     Text(
-                        if (last > 0) "${money(last)} last month" else "this month so far",
-                        color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                        if (last > 0) "${moneyUi(last)} last month" else "this month so far",
+                        color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Panel(Modifier.weight(1f), padding = 16.dp) {
                     Label("Income · ${monthName.take(3)}")
                     Spacer(Modifier.height(6.dp))
-                    Text(money(earned), style = MaterialTheme.typography.titleLarge.merge(MoneyStyle), color = K.pos, maxLines = 1)
+                    AnimatedMoney(earned, style = MaterialTheme.typography.titleLarge.merge(MoneyStyle), color = K.pos)
                     val saved = earned - spent
                     Text(
-                        if (earned > 0) "${money(abs(saved))} ${if (saved >= 0) "saved" else "overspent"}" else "nothing recorded yet",
-                        color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                        if (earned > 0) "${moneyUi(abs(saved))} ${if (saved >= 0) "saved" else "overspent"}" else "nothing recorded yet",
+                        color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
         }
 
         val overall = app.kosh.data.Forecast.overall(data)
-        if (overall != null) item { LeftToSpend(overall, onInsights) }
+        if (overall != null) item { LeftToSpend(overall, onBudgets) }
 
         val soon = Reminders.budgets(data, money = ::money) + Reminders.upcoming(data, withinDays = 14, money = ::money)
         if (soon.isNotEmpty()) item {
@@ -195,7 +243,7 @@ fun HomeScreen(
                         Text(data.emoji(name))
                         Spacer(Modifier.width(8.dp))
                         Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(money(amount), style = MoneyStyle)
+                        Text(moneyUi(amount), style = MoneyStyle)
                     }
                     Spacer(Modifier.height(7.dp))
                     Meter((amount / max).toFloat(), K.chart(i))
@@ -227,6 +275,7 @@ fun HomeScreen(
 private fun QuickAdd(data: AppData, onAdd: (Double, String) -> Unit) {
     var amount by remember { mutableStateOf("") }
     val focus = LocalFocusManager.current
+    val haptic = LocalHapticFeedback.current
     // The categories used most lately come first, then the rest.
     val categories = remember(data.txns, data.categories) {
         val known = data.expenseCategories.map { it.name }
@@ -236,37 +285,63 @@ private fun QuickAdd(data: AppData, onAdd: (Double, String) -> Unit) {
     }
     if (categories.isEmpty()) return
     val value = amount.toDoubleOrNull()?.takeIf { it > 0 }
-    Panel(padding = 16.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Label("Quick add", Modifier.weight(1f))
-            Text(if (value == null) "Type an amount" else "Now tap a category", color = K.dim, style = MaterialTheme.typography.bodySmall)
-        }
-        Spacer(Modifier.height(10.dp))
+    Panel(padding = 0.dp) {
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(K.surfaceHi).padding(horizontal = 14.dp, vertical = 11.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("₹", color = K.dim, style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.width(8.dp))
+            Box(
+                Modifier.size(34.dp).clip(CircleShape).background(K.surfaceHi),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(LocalCurrency.current.symbol, color = if (value != null) K.accent else K.dim, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(12.dp))
             Box(Modifier.weight(1f)) {
-                if (amount.isEmpty()) Text("0", color = K.dim, style = MaterialTheme.typography.titleLarge)
+                if (amount.isEmpty()) Text("Quick add expense…", color = K.dim, style = MaterialTheme.typography.bodyLarge)
                 BasicTextField(
-                    amount, { v -> amount = v.filter { it.isDigit() || it == '.' }.take(10) }, singleLine = true,
+                    amount, { v -> amount = cleanDecimal(v, maxLen = 10, maxDecimals = 2) }, singleLine = true,
                     textStyle = MaterialTheme.typography.titleLarge.merge(MoneyStyle).copy(color = K.text), cursorBrush = SolidColor(K.accent),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth(),
                 )
             }
+            if (amount.isNotEmpty()) {
+                IconButton(
+                    onClick = { amount = ""; focus.clearFocus() },
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(Icons.Rounded.Close, "Clear", tint = K.dim, modifier = Modifier.size(18.dp))
+                }
+            }
         }
-        Spacer(Modifier.height(10.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()).alpha(if (value == null) 0.45f else 1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            categories.forEach { c ->
-                Chip("${data.emoji(c)} $c", false, {
-                    if (value != null) {
-                        onAdd(value, c)
-                        amount = ""
-                        focus.clearFocus()
+        AnimatedVisibility(
+            visible = value != null,
+            enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+            exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+        ) {
+            Column {
+                Divider()
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Tap a category to save",
+                    color = K.dim, style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(categories) { c ->
+                        Chip("${data.emoji(c)} $c", false, {
+                            val amt = value ?: return@Chip
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onAdd(amt, c)
+                            amount = ""
+                            focus.clearFocus()
+                        })
                     }
-                })
+                }
             }
         }
     }
@@ -291,7 +366,7 @@ private fun NetWorthHero(data: AppData, onClick: () -> Unit) {
             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Net worth history", tint = K.dim, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.height(6.dp))
-        Text(money(data.netWorth), style = MaterialTheme.typography.displaySmall, maxLines = 1)
+        AnimatedMoney(data.netWorth, style = MaterialTheme.typography.displaySmall)
 
         val cutoff = LocalDate.now().minusDays(30).toString()
         val window = data.history.filter { it.day >= cutoff }
@@ -301,7 +376,7 @@ private fun NetWorthHero(data: AppData, onClick: () -> Unit) {
             val up = delta >= 0
             Spacer(Modifier.height(4.dp))
             Text(
-                "${if (up) "▲" else "▼"} ${money(abs(delta))}" + (changePct(from, data.netWorth)?.let { " ($it)" } ?: "") + " in 30 days",
+                "${if (up) "▲" else "▼"} ${moneyUi(abs(delta))}" + (changePct(from, data.netWorth)?.let { " ($it)" } ?: "") + " in 30 days",
                 color = if (up) K.pos else K.neg, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium,
             )
             Spacer(Modifier.height(14.dp))
@@ -313,14 +388,14 @@ private fun NetWorthHero(data: AppData, onClick: () -> Unit) {
         }
 
         Spacer(Modifier.height(18.dp))
-        Row {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f)) {
                 Label("You own")
-                Text(money(data.assets), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle), maxLines = 1)
+                FittedText(moneyUi(data.assets), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
             }
             Column(Modifier.weight(1f)) {
                 Label("You owe")
-                Text(money(data.liabilities), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle), maxLines = 1)
+                FittedText(moneyUi(data.liabilities), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
             }
         }
     }
@@ -339,14 +414,14 @@ private fun LeftToSpend(b: app.kosh.data.BudgetLine, onOpen: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Label("Left to spend this month")
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    if (b.spent >= b.budget) "−" + money(Math.rint(b.spent - b.budget)) else money(Math.rint(b.remaining)),
+                FittedText(
+                    if (b.spent >= b.budget) "−" + moneyUi(Math.rint(b.spent - b.budget)) else moneyUi(Math.rint(b.remaining)),
                     style = MaterialTheme.typography.headlineSmall.merge(MoneyStyle), color = if (b.spent >= b.budget) K.neg else K.text,
                 )
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    if (b.spent >= b.budget) "over budget" else money(Math.rint(b.perDay)) + " a day",
+                    if (b.spent >= b.budget) "over budget" else moneyUi(Math.rint(b.perDay)) + " a day",
                     fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium.merge(MoneyStyle), color = color,
                 )
                 Text("${b.daysLeft} ${if (b.daysLeft == 1) "day" else "days"} to go", color = K.dim, style = MaterialTheme.typography.bodySmall)
@@ -357,9 +432,9 @@ private fun LeftToSpend(b: app.kosh.data.BudgetLine, onOpen: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             when (b.status) {
-                app.kosh.data.BudgetStatus.OVER -> "${money(Math.rint(b.spent))} spent of ${money(Math.rint(b.budget))}"
-                app.kosh.data.BudgetStatus.LIKELY_OVER -> "Heading for ${money(Math.rint(b.projected))}" + (b.runsOut?.let { ", runs out around ${budgetDay(it)}" } ?: "")
-                else -> "${money(Math.rint(b.spent))} of ${money(Math.rint(b.budget))} used · on course for ${money(Math.rint(b.projected))}"
+                app.kosh.data.BudgetStatus.OVER -> "${moneyUi(Math.rint(b.spent))} spent of ${moneyUi(Math.rint(b.budget))}"
+                app.kosh.data.BudgetStatus.LIKELY_OVER -> "Heading for ${moneyUi(Math.rint(b.projected))}" + (b.runsOut?.let { ", runs out around ${budgetDay(it)}" } ?: "")
+                else -> "${moneyUi(Math.rint(b.spent))} of ${moneyUi(Math.rint(b.budget))} used · on course for ${moneyUi(Math.rint(b.projected))}"
             },
             color = if (b.status == app.kosh.data.BudgetStatus.LIKELY_OVER) K.neg else K.dim, style = MaterialTheme.typography.bodySmall,
         )

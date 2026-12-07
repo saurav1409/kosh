@@ -41,6 +41,8 @@ object Special {
     const val INVEST = "Investment"
     /** Money taken out of an investment. */
     const val REDEEM = "Investment Redemption"
+    /** Money paid towards a loan (EMI / prepayment). */
+    const val LOAN_EMI = "Loan Repayment"
 }
 
 /** One immutable snapshot of everything in the database, plus the numbers derived from it. */
@@ -57,6 +59,7 @@ data class AppData(
     val recurring: List<Recurring> = emptyList(),
     val settings: Map<String, String> = emptyMap(),
     val loaded: Boolean = false,
+    val rules: List<MerchantRule> = emptyList(),
 ) {
     /** The net worth the user is aiming for, and optionally by when. */
     val goalAmount: Double? get() = settings[Keys.GOAL_AMOUNT]?.toDoubleOrNull()?.takeIf { it > 0 }
@@ -101,6 +104,7 @@ data class AppData(
         Special.CARD_PAYMENT -> "💳"
         Special.TO_PERSON, Special.FROM_PERSON -> "🤝"
         Special.INVEST, Special.REDEEM -> "📈"
+        Special.LOAN_EMI -> "📉"
         else -> "🔖"
     }
 
@@ -138,11 +142,13 @@ data class AppData(
     /** People with their balance as it stands now, linked transfers included. */
     val people: List<Person> by lazy { storedPeople.map { it.copy(amount = it.amount + personDelta(it.id)) } }
 
-    /** Investments and loans as they stand now: money put in or taken out through linked transfers is included. */
+    /** Investments and loans as they stand now: money put in, taken out, or repaid towards loans is included. */
     val holdings: List<Holding> by lazy {
         storedHoldings.map { h ->
-            val d = if (h.kind.liability) 0.0 else holdingDelta(h.id)
-            if (d == 0.0) h else h.copy(
+            val d = holdingDelta(h.id)
+            if (d == 0.0) h
+            else if (h.kind.liability) h.copy(currentValue = (h.currentValue - d).coerceAtLeast(0.0))
+            else h.copy(
                 invested = (h.invested + d).coerceAtLeast(0.0), currentValue = (h.currentValue + d).coerceAtLeast(0.0),
             )
         }.sortedByDescending { it.currentValue }
@@ -177,7 +183,8 @@ data class AppData(
                 if (t.personId != null && storedPeople.any { it.id == t.personId }) {
                     e += if (t.category == Special.FROM_PERSON) -t.amount else t.amount
                 }
-                if (t.holdingId != null && storedHoldings.any { it.id == t.holdingId && !it.kind.liability }) {
+                if (t.holdingId != null && storedHoldings.any { it.id == t.holdingId }) {
+                    // For assets, INVEST raises assets (+); for loans, LOAN_EMI / INVEST lowers liabilities (+).
                     e += if (t.category == Special.REDEEM) -t.amount else t.amount
                 }
                 e
@@ -217,16 +224,28 @@ data class AppData(
 
     val toReview: List<Txn> by lazy { txns.filter { !it.reviewed } }
 
-    fun spent(month: YearMonth): Double =
-        txns.sumOf { if (it.type == TxnType.EXPENSE && it.month() == month) it.amount else 0.0 }
+    fun spent(month: YearMonth): Double = txns.sumOf {
+        when {
+            it.month() != month -> 0.0
+            it.type == TxnType.EXPENSE -> it.amount
+            it.type == TxnType.INCOME && it.refundFor != null -> -it.amount
+            else -> 0.0
+        }
+    }.coerceAtLeast(0.0)
 
     fun earned(month: YearMonth): Double =
-        txns.sumOf { if (it.type == TxnType.INCOME && it.month() == month) it.amount else 0.0 }
+        txns.sumOf { if (it.type == TxnType.INCOME && it.refundFor == null && it.month() == month) it.amount else 0.0 }
 
-    /** Spending per category for a month, biggest first. */
-    fun byCategory(month: YearMonth): List<Pair<String, Double>> =
-        txns.filter { it.type == TxnType.EXPENSE && it.month() == month }
-            .groupBy { it.category }
-            .map { (k, v) -> k to v.sumOf { it.amount } }
-            .sortedByDescending { it.second }
+    /** Spending per category for a month, net of category-linked refunds, biggest first. */
+    fun byCategory(month: YearMonth): List<Pair<String, Double>> {
+        val m = HashMap<String, Double>()
+        for (t in txns) {
+            if (t.month() != month) continue
+            when {
+                t.type == TxnType.EXPENSE -> m[t.category] = (m[t.category] ?: 0.0) + t.amount
+                t.type == TxnType.INCOME && t.refundFor != null -> m[t.refundFor] = (m[t.refundFor] ?: 0.0) - t.amount
+            }
+        }
+        return m.entries.filter { it.value > 0.004 }.map { it.key to it.value }.sortedByDescending { it.second }
+    }
 }

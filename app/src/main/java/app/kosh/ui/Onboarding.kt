@@ -1,5 +1,15 @@
 package app.kosh.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +42,7 @@ fun OnboardingScreen(
 ) {
     var step by remember { mutableIntStateOf(0) }
     val last = 3
+    BackHandler(enabled = step > 0) { step-- }
 
     Column(
         Modifier.fillMaxSize().background(K.bg).statusBarsPadding().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 18.dp),
@@ -39,16 +50,29 @@ fun OnboardingScreen(
         // Progress dots
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
             repeat(last + 1) { i ->
+                val dotWidth by animateDpAsState(if (i == step) 22.dp else 6.dp, tween(240), label = "dotW")
+                val dotColor by animateColorAsState(if (i <= step) K.accent else K.line, tween(240), label = "dotC")
                 Box(
-                    Modifier.padding(horizontal = 4.dp).height(6.dp).width(if (i == step) 22.dp else 6.dp)
-                        .clip(CircleShape).background(if (i <= step) K.accent else K.line)
+                    Modifier.padding(horizontal = 4.dp).height(6.dp).width(dotWidth)
+                        .clip(CircleShape).background(dotColor)
                 )
             }
         }
         Spacer(Modifier.height(22.dp))
 
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            when (step) {
+        AnimatedContent(
+            targetState = step,
+            modifier = Modifier.weight(1f),
+            transitionSpec = {
+                val forward = targetState > initialState
+                val offset = { full: Int -> if (forward) full / 4 else -full / 4 }
+                (slideInHorizontally(tween(240), offset) + fadeIn(tween(220))) togetherWith
+                    (slideOutHorizontally(tween(200)) { full -> if (forward) -full / 4 else full / 4 } + fadeOut(tween(160)))
+            },
+            label = "onboardingStep",
+        ) { currentStep ->
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            when (currentStep) {
                 0 -> {
                     Text("Welcome to Kosh", style = MaterialTheme.typography.headlineMedium)
                     Text(
@@ -121,6 +145,7 @@ fun OnboardingScreen(
                     Text("To stop Kosh reading messages later, switch the permission off in your phone's settings, or use Settings → Erase everything to remove all data.", color = K.dim, style = MaterialTheme.typography.bodySmall)
                 }
             }
+        }
         }
 
         Spacer(Modifier.height(14.dp))

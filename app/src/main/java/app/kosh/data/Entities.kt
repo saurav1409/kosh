@@ -9,6 +9,9 @@ enum class AccountType(val label: String) {
     BANK("Bank account"), CASH("Cash"), WALLET("Wallet"), CREDIT_CARD("Credit card")
 }
 enum class Source { MANUAL, SMS, NOTIFICATION, IMPORT }
+enum class Cadence(val label: String) {
+    WEEKLY("Weekly"), MONTHLY("Monthly"), QUARTERLY("Quarterly"), YEARLY("Yearly")
+}
 
 enum class HoldingKind(val label: String, val emoji: String, val liability: Boolean = false) {
     FD("Fixed deposit", "🏦"),
@@ -69,7 +72,18 @@ data class Txn(
     val tags: String? = null,
     /** File name of a picture kept as proof (a receipt, or a note of money lent or borrowed), in the app's proofs folder. */
     val photo: String? = null,
+    /** For a refund (INCOME): the spending category this refund offsets so net spend stays accurate. */
+    val refundFor: String? = null,
+    /** Set when auto-posted by a [Recurring] rule, so bank alerts arriving ±3 days later still match it. */
+    val recurringId: Long? = null,
+    /**
+     * The same on every device that syncs this transaction, unlike [id], which each device numbers for
+     * itself. Cloud sync matches transactions by this. A copy that is a new transaction needs a new one.
+     */
+    val syncId: String = newSyncId(),
 )
+
+fun newSyncId(): String = java.util.UUID.randomUUID().toString()
 
 @Entity(tableName = "categories")
 data class Category(
@@ -160,10 +174,12 @@ data class Recurring(
     val category: String,
     val note: String = "",
     val dayOfMonth: Int,
-    /** The last month (yyyy-MM) a transaction was created for. */
+    /** The last date (yyyy-MM-dd) or month (yyyy-MM) a transaction was created for. */
     val lastPosted: String? = null,
     val personId: Long? = null,
     val holdingId: Long? = null,
+    val cadence: Cadence = Cadence.MONTHLY,
+    val paused: Boolean = false,
 )
 
 /** A single named preference kept with the data so it is backed up with it (net worth goal, overall budget). */

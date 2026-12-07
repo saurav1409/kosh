@@ -2,6 +2,9 @@ package app.kosh.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.MaterialTheme
@@ -19,9 +22,11 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.clickable
 import app.kosh.data.AppData
 import app.kosh.data.Forecast
 import app.kosh.data.Keys
@@ -75,11 +80,11 @@ fun NetWorthScreen(data: AppData, run: (suspend Repo.() -> Unit) -> Unit, onBack
                 Panel(Modifier.fillMaxWidth()) {
                     Label("Net worth today")
                     Spacer(Modifier.height(4.dp))
-                    Text(money(Math.rint(data.netWorth)), style = MaterialTheme.typography.displaySmall, maxLines = 1)
+                    FittedText(moneyUi(Math.rint(data.netWorth)), style = MaterialTheme.typography.displaySmall)
                     Spacer(Modifier.height(6.dp))
                     if (pts.size >= 2) {
                         Text(
-                            "${if (up) "▲" else "▼"} ${money(Math.rint(abs(delta)))}" + (changePct(first.value, last.value)?.let { "  ($it)" } ?: ""),
+                            "${if (up) "▲" else "▼"} ${moneyUi(Math.rint(abs(delta)))}" + (changePct(first.value, last.value)?.let { "  ($it)" } ?: ""),
                             color = if (up) K.pos else K.neg, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                         )
                         Text("since ${first.date()}", color = K.dim, style = MaterialTheme.typography.bodySmall)
@@ -93,19 +98,39 @@ fun NetWorthScreen(data: AppData, run: (suspend Repo.() -> Unit) -> Unit, onBack
 
             if (pts.size >= 2) {
                 item {
+                    var picked by remember(pts) { mutableIntStateOf(-1) }
                     Panel(Modifier.fillMaxWidth(), padding = 16.dp) {
-                        Label("Trend")
+                        val inspected = pts.getOrNull(picked)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Label(if (inspected != null) inspected.date() else "Trend", Modifier.weight(1f))
+                            if (inspected != null) {
+                                val d = inspected.value - first.value
+                                Text(
+                                    moneyUi(Math.rint(inspected.value)) +
+                                        if (picked > 0) " (${if (d >= 0) "+" else "−"}${moneyShortUi(abs(d))})" else "",
+                                    style = MaterialTheme.typography.titleSmall.merge(MoneyStyle),
+                                    color = if (d >= 0) K.pos else K.neg,
+                                )
+                            } else {
+                                Text("Drag to inspect", color = K.dim, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                         Spacer(Modifier.height(12.dp))
                         val values = pts.map { it.value }
                         val lo = values.min()
                         val hi = values.max()
                         Row(Modifier.height(210.dp)) {
-                            TrendChart(values, if (up) K.pos else K.neg, K.line, K.text, Modifier.weight(1f).fillMaxHeight())
+                            TrendChart(
+                                values, if (up) K.pos else K.neg, K.line, K.text,
+                                Modifier.weight(1f).fillMaxHeight(),
+                                selected = picked,
+                                onSelect = { picked = it },
+                            )
                             Spacer(Modifier.width(10.dp))
                             // The axis shows real rupee values so the zoomed scale is not mistaken for a big swing.
                             Column(Modifier.fillMaxHeight().padding(vertical = 10.dp), verticalArrangement = Arrangement.SpaceBetween, horizontalAlignment = Alignment.End) {
                                 listOf(hi, (hi + lo) / 2, lo).forEach {
-                                    Text(moneyShort(it), color = K.dim, style = MaterialTheme.typography.labelSmall.merge(MoneyStyle))
+                                    Text(moneyShortUi(it), color = K.dim, style = MaterialTheme.typography.labelSmall.merge(MoneyStyle))
                                 }
                             }
                         }
@@ -116,28 +141,52 @@ fun NetWorthScreen(data: AppData, run: (suspend Repo.() -> Unit) -> Unit, onBack
                         }
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "The scale is zoomed in to this period's range (${money(Math.rint(hi - lo))} from lowest to highest) so that small changes are easy to see.",
+                            "The scale is zoomed in to this period's range (${moneyUi(Math.rint(hi - lo))} from lowest to highest) so that small changes are easy to see.",
                             color = K.dim, style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
                 item {
-                    val steps = pts.zipWithNext { a, b -> b.value - a.value }
-                    val size = ceil(steps.size / 30.0).toInt().coerceAtLeast(1)
-                    val buckets = steps.chunked(size).map { it.sum() }
+                    val stepPairs = pts.zipWithNext { a, b -> b.day to (b.value - a.value) }
+                    val size = ceil(stepPairs.size / 30.0).toInt().coerceAtLeast(1)
+                    val chunks = stepPairs.chunked(size)
+                    val buckets = chunks.map { it.sumOf { s -> s.second } }
+                    var pickedBar by remember(pts) { mutableIntStateOf(-1) }
                     Panel(Modifier.fillMaxWidth(), padding = 16.dp) {
-                        Label(if (size == 1) "Change, day by day" else "Change, every $size days")
+                        val barVal = buckets.getOrNull(pickedBar)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Label(
+                                if (barVal != null) {
+                                    val c = chunks[pickedBar]
+                                    val dEnd = runCatching { LocalDate.parse(c.last().first).format(nwDate) }.getOrDefault(c.last().first)
+                                    if (c.size == 1) dEnd else "Ending $dEnd"
+                                } else if (size == 1) "Change, day by day" else "Change, every $size days",
+                                Modifier.weight(1f),
+                            )
+                            if (barVal != null) {
+                                Text(
+                                    (if (barVal >= 0) "+" else "−") + moneyUi(Math.rint(abs(barVal))),
+                                    style = MaterialTheme.typography.titleSmall.merge(MoneyStyle),
+                                    color = if (barVal >= 0) K.pos else K.neg,
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(12.dp))
-                        DeltaBars(buckets, K.pos, K.neg, K.line, Modifier.fillMaxWidth().height(130.dp))
+                        DeltaBars(
+                            buckets, K.pos, K.neg, K.line,
+                            Modifier.fillMaxWidth().height(130.dp),
+                            selected = pickedBar,
+                            onSelect = { pickedBar = it },
+                        )
                         Spacer(Modifier.height(10.dp))
-                        Row {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Column(Modifier.weight(1f)) {
                                 Label("Biggest rise", color = K.pos)
-                                Text("+" + money(Math.rint(buckets.max().coerceAtLeast(0.0))), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
+                                FittedText("+" + moneyUi(Math.rint(buckets.max().coerceAtLeast(0.0))), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
                             }
                             Column(Modifier.weight(1f)) {
                                 Label("Biggest fall", color = K.neg)
-                                Text("−" + money(Math.rint(abs(buckets.min().coerceAtMost(0.0)))), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
+                                FittedText("−" + moneyUi(Math.rint(abs(buckets.min().coerceAtMost(0.0)))), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
                             }
                         }
                     }
@@ -147,13 +196,13 @@ fun NetWorthScreen(data: AppData, run: (suspend Repo.() -> Unit) -> Unit, onBack
                         Panel(Modifier.weight(1f), padding = 16.dp) {
                             Label("Highest")
                             Spacer(Modifier.height(4.dp))
-                            Text(money(Math.rint(high.value)), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle), maxLines = 1)
+                            FittedText(moneyUi(Math.rint(high.value)), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
                             Text(high.date(), color = K.dim, style = MaterialTheme.typography.bodySmall)
                         }
                         Panel(Modifier.weight(1f), padding = 16.dp) {
                             Label("Lowest")
                             Spacer(Modifier.height(4.dp))
-                            Text(money(Math.rint(low.value)), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle), maxLines = 1)
+                            FittedText(moneyUi(Math.rint(low.value)), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
                             Text(low.date(), color = K.dim, style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -187,20 +236,20 @@ private fun GoalPanel(data: AppData, run: (suspend Repo.() -> Unit) -> Unit) {
             Text("Pick a net worth to aim for, and optionally a date, to see how far along you are and what it takes each month.", color = K.dim, style = MaterialTheme.typography.bodyMedium)
         } else {
             Spacer(Modifier.height(6.dp))
-            Text("${(g.fraction * 100).toInt()}% of ${money(Math.rint(g.target))}", style = MaterialTheme.typography.titleLarge)
+            Text("${(g.fraction * 100).toInt()}% of ${moneyUi(Math.rint(g.target))}", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(10.dp))
             Meter(g.fraction.toFloat(), K.accent, height = 9.dp)
             Spacer(Modifier.height(8.dp))
             Text(
-                if (g.remaining <= 0) "Goal reached." else "${money(Math.rint(g.remaining))} to go" + (g.date?.let { " by ${it.format(nwDate)}" } ?: ""),
+                if (g.remaining <= 0) "Goal reached." else "${moneyUi(Math.rint(g.remaining))} to go" + (g.date?.let { " by ${it.format(nwDate)}" } ?: ""),
                 style = MaterialTheme.typography.bodyMedium,
             )
             if (g.remaining > 0) {
                 val need = g.neededPerMonth
                 val pace = g.pacePerMonth
                 val lines = listOfNotNull(
-                    need?.let { "Getting there on time takes about ${money(Math.rint(it))} a month." },
-                    pace?.let { "Over the last three months your net worth has ${if (it >= 0) "grown" else "fallen"} by about ${money(Math.rint(abs(it)))} a month." },
+                    need?.let { "Getting there on time takes about ${moneyUi(Math.rint(it))} a month." },
+                    pace?.let { "Over the last three months your net worth has ${if (it >= 0) "grown" else "fallen"} by about ${moneyUi(Math.rint(abs(it)))} a month." },
                 )
                 if (lines.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
@@ -216,7 +265,7 @@ private fun GoalPanel(data: AppData, run: (suspend Repo.() -> Unit) -> Unit) {
         var picking by remember { mutableStateOf(false) }
         val zone = java.time.ZoneId.systemDefault()
         Sheet("Net worth goal", { editing = false }) {
-            Field("Net worth to reach", amount, { amount = it }, number = true, prefix = "₹")
+            Field("Net worth to reach", amount, { amount = it }, number = true, prefix = LocalCurrency.current.symbol)
             Label("By when (optional)")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Chip("📅  " + (date?.format(nwDate) ?: "Pick a date"), false, { picking = true })
@@ -242,8 +291,51 @@ private fun GoalPanel(data: AppData, run: (suspend Repo.() -> Unit) -> Unit) {
 
 /** A line whose vertical scale spans only the lowest to the highest value given, with guide lines at top, middle and bottom. */
 @Composable
-fun TrendChart(values: List<Double>, color: Color, grid: Color, marker: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier) {
+fun TrendChart(
+    values: List<Double>,
+    color: Color,
+    grid: Color,
+    marker: Color,
+    modifier: Modifier = Modifier,
+    selected: Int = -1,
+    onSelect: ((Int) -> Unit)? = null,
+) {
+    val haptic = LocalHapticFeedback.current
+    val currentSelected by rememberUpdatedState(selected)
+    val currentOnSelect by rememberUpdatedState(onSelect)
+
+    val touch = if (onSelect == null || values.size < 2) Modifier else Modifier
+        .pointerInput(values.size) {
+            detectTapGestures { offset ->
+                val idx = ((offset.x / size.width) * (values.size - 1) + 0.5f).toInt().coerceIn(0, values.lastIndex)
+                val next = if (currentSelected == idx) -1 else idx
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                currentOnSelect?.invoke(next)
+            }
+        }
+        .pointerInput(values.size) {
+            var last = -1
+            detectHorizontalDragGestures(
+                onDragStart = { offset ->
+                    val idx = ((offset.x / size.width) * (values.size - 1) + 0.5f).toInt().coerceIn(0, values.lastIndex)
+                    last = idx
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    currentOnSelect?.invoke(idx)
+                },
+                onHorizontalDrag = { change, _ ->
+                    val idx = ((change.position.x / size.width) * (values.size - 1) + 0.5f).toInt().coerceIn(0, values.lastIndex)
+                    if (idx != last) {
+                        last = idx
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnSelect?.invoke(idx)
+                    }
+                },
+                onDragEnd = { currentOnSelect?.invoke(-1) },
+                onDragCancel = { currentOnSelect?.invoke(-1) },
+            )
+        }
+
+    Canvas(modifier.then(touch)) {
         if (values.size < 2) return@Canvas
         val min = values.min()
         val max = values.max()
@@ -275,13 +367,62 @@ fun TrendChart(values: List<Double>, color: Color, grid: Color, marker: Color, m
             drawCircle(color, 2.5.dp.toPx(), Offset(x(i), y(values[i])))
         }
         drawCircle(color, 5.dp.toPx(), Offset(x(values.lastIndex), y(values.last())))
+        if (selected in values.indices) {
+            val sx = x(selected)
+            val sy = y(values[selected])
+            drawLine(marker.copy(alpha = 0.45f), Offset(sx, 0f), Offset(sx, size.height), 1.dp.toPx(), pathEffect = dash)
+            drawCircle(color.copy(alpha = 0.25f), 11.dp.toPx(), Offset(sx, sy))
+            drawCircle(marker, 6.dp.toPx(), Offset(sx, sy))
+            drawCircle(color, 3.5.dp.toPx(), Offset(sx, sy))
+        }
     }
 }
 
 /** Bars rising above or dropping below a zero line: gains one colour, losses another. */
 @Composable
-fun DeltaBars(values: List<Double>, up: Color, down: Color, axis: Color, modifier: Modifier = Modifier) {
-    Canvas(modifier) {
+fun DeltaBars(
+    values: List<Double>,
+    up: Color,
+    down: Color,
+    axis: Color,
+    modifier: Modifier = Modifier,
+    selected: Int = -1,
+    onSelect: ((Int) -> Unit)? = null,
+) {
+    val haptic = LocalHapticFeedback.current
+    val currentSelected by rememberUpdatedState(selected)
+    val currentOnSelect by rememberUpdatedState(onSelect)
+
+    val touch = if (onSelect == null || values.isEmpty()) Modifier else Modifier
+        .pointerInput(values.size) {
+            detectTapGestures { offset ->
+                val idx = ((offset.x / size.width) * values.size).toInt().coerceIn(0, values.lastIndex)
+                val next = if (currentSelected == idx) -1 else idx
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                currentOnSelect?.invoke(next)
+            }
+        }
+        .pointerInput(values.size) {
+            var last = -1
+            detectHorizontalDragGestures(
+                onDragStart = { offset ->
+                    val idx = ((offset.x / size.width) * values.size).toInt().coerceIn(0, values.lastIndex)
+                    last = idx
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    currentOnSelect?.invoke(idx)
+                },
+                onHorizontalDrag = { change, _ ->
+                    val idx = ((change.position.x / size.width) * values.size).toInt().coerceIn(0, values.lastIndex)
+                    if (idx != last) {
+                        last = idx
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnSelect?.invoke(idx)
+                    }
+                },
+            )
+        }
+
+    Canvas(modifier.then(touch)) {
         if (values.isEmpty()) return@Canvas
         val top = values.max().coerceAtLeast(0.0)
         val bottom = abs(values.min().coerceAtMost(0.0))
@@ -290,12 +431,14 @@ fun DeltaBars(values: List<Double>, up: Color, down: Color, axis: Color, modifie
         val slot = size.width / values.size
         val w = (slot * 0.68f).coerceAtMost(18.dp.toPx())
         val r = CornerRadius(2.dp.toPx())
+        val hasSelection = selected in values.indices
         values.forEachIndexed { i, v ->
             // Even a tiny change gets a visible sliver, so a quiet stretch does not look like missing data.
             val len = ((abs(v) / span) * size.height).toFloat().coerceAtLeast(if (abs(v) > 0.5) 2.dp.toPx() else 0f)
             val left = slot * i + (slot - w) / 2
-            if (v >= 0) drawRoundRect(up, Offset(left, zero - len), Size(w, len), r)
-            else drawRoundRect(down, Offset(left, zero), Size(w, len), r)
+            val alpha = if (hasSelection && i != selected) 0.35f else 1f
+            if (v >= 0) drawRoundRect(up.copy(alpha = alpha), Offset(left, zero - len), Size(w, len), r)
+            else drawRoundRect(down.copy(alpha = alpha), Offset(left, zero), Size(w, len), r)
         }
         drawLine(axis, Offset(0f, zero), Offset(size.width, zero), 1.dp.toPx())
     }

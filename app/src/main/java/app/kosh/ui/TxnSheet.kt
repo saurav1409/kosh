@@ -4,6 +4,12 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,8 +28,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,16 +67,24 @@ import java.time.ZoneOffset
  * [startLending] opens the form already set to "Lent / Borrowed" (from the Review inbox, for example);
  * with no [initial] it also starts on adding a new person.
  */
+private data class SplitDraft(
+    val amount: String,
+    val category: String,
+    val personId: Long? = null,
+)
+
 @Composable
 fun TxnSheet(
     initial: Txn?,
     data: AppData,
     onSave: (Txn, Boolean, String?) -> Unit,
+    onSplit: ((List<Txn>, Txn?) -> Unit)? = null,
     onDelete: (Txn) -> Unit,
     onDismiss: () -> Unit,
     startLending: Boolean = false,
     /** Joins this captured alert with another one for the same payment (see [Dedup.repeats]). */
     onJoin: (Txn, Txn) -> Unit = { _, _ -> },
+    onCrossCurrency: (() -> Unit)? = null,
 ) {
     // A draft that has never been saved (for example one started from an alert) counts as new.
     val isNew = initial == null || initial.id == 0L
@@ -108,33 +124,132 @@ fun TxnSheet(
     var photo by remember { mutableStateOf(initial?.photo) }
     var repeat by remember { mutableStateOf(false) }
     var tags by remember { mutableStateOf(initial?.tags?.replace(",", ", ") ?: "") }
+    var refundFor by remember { mutableStateOf(initial?.refundFor) }
     var ts by remember { mutableLongStateOf(initial?.timestamp ?: System.currentTimeMillis()) }
     var pickDate by remember { mutableStateOf(false) }
+    var showMore by remember { mutableStateOf(!initial?.tags.isNullOrBlank() || initial?.photo != null) }
+    var splitting by remember { mutableStateOf(false) }
+    var splits by remember { mutableStateOf<List<SplitDraft>>(emptyList()) }
     val focus = remember { FocusRequester() }
+    val haptic = LocalHapticFeedback.current
 
     val options = when (type) {
         TxnType.EXPENSE -> data.expenseCategories
         TxnType.INCOME -> data.incomeCategories
         TxnType.TRANSFER -> emptyList()
     }
-    val investments = data.holdings.filter { !it.kind.liability }
+    val holdings = data.holdings
     val value = amount.toDoubleOrNull() ?: 0.0
     val chosen = category?.takeIf { c -> options.any { it.name == c } }
     val person = data.people.firstOrNull { it.id == personId }
-    val holding = investments.firstOrNull { it.id == holdingId }
+    val holding = holdings.firstOrNull { it.id == holdingId }
     val lending = type == TxnType.TRANSFER && link == 1
     val newName = newPersonName.trim()
     val personName = if (addingPerson) newName else person?.name
     // Lending and borrowing always move money in or out of one of your accounts, so one must be picked.
     val needsAccount = lending && data.accounts.isNotEmpty()
-    val valid = value > 0 && (!needsAccount || data.accountMap.containsKey(accountId)) && when {
+    val splitTotal = splits.sumOf { it.amount.toDoubleOrNull() ?: 0.0 }
+    val splitValid = splitting && type == TxnType.EXPENSE && value > 0 && splits.size >= 2 &&
+        kotlin.math.abs(splitTotal - value) < 0.01 &&
+        splits.all { s -> (s.amount.toDoubleOrNull() ?: 0.0) > 0 && (s.personId != null || s.category.isNotBlank()) }
+    val valid = if (splitting && type == TxnType.EXPENSE) splitValid else value > 0 && (!needsAccount || data.accountMap.containsKey(accountId)) && when {
         type != TxnType.TRANSFER -> chosen != null
         link == 1 -> if (addingPerson) newName.isNotEmpty() else person != null
         link == 2 -> holding != null
         else -> true
     }
 
-    Sheet(if (isNew) "New transaction" else "Edit transaction", onDismiss) {
+    val extraCount = listOfNotNull(
+        cleanTags(tags)?.takeIf { it.isNotEmpty() },
+        photo,
+        "repeat".takeIf { repeat },
+    ).size
+
+    Sheet(
+        title = if (isNew) "New transaction" else "Edit transaction",
+        onDismiss = onDismiss,
+        headerAction = if (!isNew) {
+            {
+                DangerText("Delete", {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onDelete(initial!!)
+                })
+            }
+        } else null,
+        footer = {
+            PrimaryButton(if (splitting && type == TxnType.EXPENSE) "Save ${splits.size} splits" else "Save", enabled = valid, onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                if (splitting && type == TxnType.EXPENSE && onSplit != null) {
+                    val baseNote = note.trim()
+                    val cleanedTags = cleanTags(tags)
+                    val built = splits.map { s ->
+                        val amt = s.amount.toDouble()
+                        if (s.personId != null) {
+                            val pName = data.people.firstOrNull { it.id == s.personId }?.name ?: "friend"
+                            Txn(
+                                amount = amt, type = TxnType.TRANSFER, accountId = accountId, toAccountId = null,
+                                personId = s.personId, category = Special.TO_PERSON,
+                                note = if (baseNote.isNotEmpty()) "$baseNote (split with $pName)" else "Split with $pName",
+                                timestamp = ts, tags = cleanedTags,
+                            )
+                        } else {
+                            Txn(
+                                amount = amt, type = TxnType.EXPENSE, accountId = accountId, toAccountId = null,
+                                category = s.category, note = baseNote, timestamp = ts, tags = cleanedTags,
+                            )
+                        }
+                    }
+                    onSplit(built, initial?.takeIf { it.id != 0L })
+                    return@PrimaryButton
+                }
+                val base = initial ?: Txn(amount = value, type = type, category = "", timestamp = ts)
+                val common = base.copy(
+                    amount = value, type = type, timestamp = ts, personId = null, holdingId = null, tags = cleanTags(tags), photo = photo,
+                    refundFor = if (type == TxnType.INCOME && chosen == "Refund") refundFor else null,
+                )
+                val saved = when {
+                    type != TxnType.TRANSFER -> common.copy(note = note.trim(), accountId = accountId, toAccountId = null, category = chosen!!)
+                    link == 1 -> common.copy(
+                        // The account is on the side the money leaves from, or arrives at.
+                        accountId = accountId.takeIf { outward }, toAccountId = accountId.takeIf { !outward },
+                        // A new person gets their id when they are added, just before this is saved.
+                        personId = if (addingPerson) null else personId, category = if (outward) Special.TO_PERSON else Special.FROM_PERSON,
+                        note = note.trim().ifBlank { if (outward) "Given to $personName" else "Received from $personName" },
+                    )
+                    link == 2 -> {
+                        val isLoan = holding!!.kind.liability
+                        common.copy(
+                            accountId = accountId.takeIf { outward }, toAccountId = accountId.takeIf { !outward },
+                            holdingId = holdingId,
+                            category = when {
+                                isLoan && outward -> Special.LOAN_EMI
+                                outward -> Special.INVEST
+                                else -> Special.REDEEM
+                            },
+                            note = note.trim().ifBlank {
+                                when {
+                                    isLoan && outward -> "EMI for ${holding.name}"
+                                    isLoan -> "Loan top-up (${holding.name})"
+                                    outward -> "Invested in ${holding.name}"
+                                    else -> "Withdrawn from ${holding.name}"
+                                }
+                            },
+                        )
+                    }
+                    else -> common.copy(
+                        note = note.trim(), accountId = accountId, toAccountId = toId,
+                        category = when {
+                            // Money moved onto a credit card is a bill payment, never spending.
+                            data.accountMap[toId]?.type == AccountType.CREDIT_CARD -> Special.CARD_PAYMENT
+                            initial?.type == TxnType.TRANSFER && initial.personId == null && initial.holdingId == null -> initial.category
+                            else -> Special.TRANSFER
+                        },
+                    )
+                }
+                onSave(saved, repeat, newName.takeIf { lending && addingPerson })
+            })
+        },
+    ) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Chip("Spent", type == TxnType.EXPENSE, { type = TxnType.EXPENSE })
             Chip("Received", type == TxnType.INCOME, { type = TxnType.INCOME })
@@ -154,13 +269,13 @@ fun TxnSheet(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(K.surfaceHi).padding(horizontal = 20.dp, vertical = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("₹", fontSize = 34.sp, color = K.dim)
+            Text(LocalCurrency.current.symbol, fontSize = 34.sp, color = K.dim)
             Spacer(Modifier.width(8.dp))
             Box(Modifier.weight(1f)) {
                 if (amount.isEmpty()) Text("0", fontSize = 40.sp, color = K.dim)
                 BasicTextField(
                     value = amount,
-                    onValueChange = { v -> amount = v.filter { it.isDigit() || it == '.' }.take(12) },
+                    onValueChange = { v -> amount = cleanDecimal(v, maxLen = 12, maxDecimals = 2) },
                     singleLine = true,
                     textStyle = MoneyStyle.copy(fontSize = 40.sp, color = K.text),
                     cursorBrush = SolidColor(K.accent),
@@ -171,25 +286,103 @@ fun TxnSheet(
         }
         if (initial == null) LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
 
-        Field(if (type == TxnType.INCOME) "From (optional)" else if (type == TxnType.TRANSFER) "Note (optional)" else "Paid to (optional)", note, { note = it })
-        Field("Tags (optional, separate with commas)", tags, { tags = it })
-        val unused = data.allTags.filter { it !in (cleanTags(tags)?.split(',') ?: emptyList()) }.take(6)
-        if (unused.isNotEmpty()) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                unused.forEach { t -> Chip("#$t", false, { tags = if (tags.isBlank()) t else tags.trimEnd().trimEnd(',') + ", $t" }) }
-            }
-        }
-
-        if (options.isNotEmpty()) {
+        if (options.isNotEmpty() && !(splitting && type == TxnType.EXPENSE)) {
             Label("Category")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 options.forEach { c -> Chip("${c.emoji} ${c.name}", chosen == c.name, { category = c.name }) }
+            }
+            if (type == TxnType.INCOME && chosen == "Refund" && data.expenseCategories.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Label("Offsets spending in (optional)")
+                Text(
+                    "Reduces that category's net spend instead of counting as extra income.",
+                    color = K.dim, style = MaterialTheme.typography.bodySmall,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    data.expenseCategories.forEach { c ->
+                        Chip("${c.emoji} ${c.name}", refundFor == c.name, { refundFor = if (refundFor == c.name) null else c.name })
+                    }
+                }
+            }
+        }
+
+        if (splitting && type == TxnType.EXPENSE) {
+            val remaining = value - splitTotal
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("Split into ${splits.size} parts", Modifier.weight(1f))
+                Text(
+                    when {
+                        kotlin.math.abs(remaining) < 0.01 -> "All split ✓"
+                        remaining > 0 -> "${money(remaining)} left"
+                        else -> "${money(-remaining)} over"
+                    },
+                    color = when {
+                        kotlin.math.abs(remaining) < 0.01 -> K.pos
+                        remaining > 0 -> K.warn
+                        else -> K.neg
+                    },
+                    style = MaterialTheme.typography.bodySmall.merge(MoneyStyle),
+                )
+            }
+            splits.forEachIndexed { idx, s ->
+                Panel(padding = 12.dp, color = K.surfaceHi) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Label("Part ${idx + 1}", Modifier.weight(1f))
+                        if (splits.size > 2) {
+                            DangerText("Remove", { splits = splits.filterIndexed { i, _ -> i != idx } })
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Field(
+                        "Amount", s.amount,
+                        { v -> splits = splits.mapIndexed { i, it -> if (i == idx) it.copy(amount = v) else it } },
+                        number = true, prefix = LocalCurrency.current.symbol,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        data.expenseCategories.forEach { c ->
+                            Chip(
+                                "${c.emoji} ${c.name}", s.personId == null && s.category == c.name,
+                                { splits = splits.mapIndexed { i, it -> if (i == idx) it.copy(category = c.name, personId = null) else it } },
+                            )
+                        }
+                        data.people.forEach { p ->
+                            Chip(
+                                "🤝 ${p.name}", s.personId == p.id,
+                                { splits = splits.mapIndexed { i, it -> if (i == idx) it.copy(personId = p.id) else it } },
+                            )
+                        }
+                    }
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip("＋ Add part", false, {
+                    val left = (value - splitTotal).coerceAtLeast(0.0)
+                    val fallbackCat = data.expenseCategories.firstOrNull { it.name != splits.lastOrNull()?.category }?.name
+                        ?: data.expenseCategories.firstOrNull()?.name ?: Special.OTHER
+                    splits = splits + SplitDraft(if (left > 0.004) left.editable() else "", fallbackCat)
+                })
+                if (remaining > 0.004 && splits.isNotEmpty()) {
+                    Chip("Fill rest onto Part ${splits.size}", false, {
+                        val lastIdx = splits.lastIndex
+                        val cur = splits[lastIdx].amount.toDoubleOrNull() ?: 0.0
+                        splits = splits.mapIndexed { i, it -> if (i == lastIdx) it.copy(amount = (cur + remaining).editable()) else it }
+                    })
+                }
             }
         }
 
         if (type == TxnType.TRANSFER && !lending) {
             Label("Transfer with")
-            Segments(listOf("An account", "An investment"), if (link == 2) 1 else 0) { link = if (it == 1) 2 else 0 }
+            Segments(listOf("An account", "Investment / Loan"), if (link == 2) 1 else 0) { link = if (it == 1) 2 else 0 }
+            if (isNew && onCrossCurrency != null) {
+                Row {
+                    Chip("⇄ Another currency (FX)", false, {
+                        onDismiss()
+                        onCrossCurrency()
+                    })
+                }
+            }
         }
         val linked = type == TxnType.TRANSFER && link != 0
 
@@ -227,18 +420,24 @@ fun TxnSheet(
             }
         }
         if (linked && link == 2) {
+            val isLoan = holding?.kind?.liability == true
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Chip("Put money in", outward, { outward = true })
-                Chip("Took money out", !outward, { outward = false })
+                Chip(if (isLoan) "Pay EMI / principal" else "Put money in", outward, { outward = true })
+                Chip(if (isLoan) "Borrow / top-up" else "Took money out", !outward, { outward = false })
             }
-            if (investments.isEmpty()) {
-                Text("Add the investment under Wealth → Investments first.", color = K.dim, style = MaterialTheme.typography.bodyMedium)
+            if (holdings.isEmpty()) {
+                Text("Add an investment or loan under Wealth first.", color = K.dim, style = MaterialTheme.typography.bodyMedium)
             } else {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    investments.forEach { h -> Chip("${h.kind.emoji} ${h.name}", holdingId == h.id, { holdingId = h.id }) }
+                    holdings.forEach { h -> Chip("${h.kind.emoji} ${h.name}", holdingId == h.id, { holdingId = h.id }) }
                 }
                 Text(
-                    "Its invested amount and value ${if (outward) "go up" else "come down"} by this amount.",
+                    when {
+                        isLoan && outward && holding?.rate != null && holding.rate > 0 ->
+                            "Lowers ${holding.name} outstanding by ${moneyUi(value)} (est. monthly interest ~${moneyUi(Math.rint(holding.currentValue * holding.rate / 1200.0))})."
+                        isLoan -> "Its outstanding balance ${if (outward) "comes down" else "goes up"} by this amount."
+                        else -> "Its invested amount and value ${if (outward) "go up" else "come down"} by this amount."
+                    },
                     color = K.dim, style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -279,22 +478,65 @@ fun TxnSheet(
             }
         }
 
-        Label("Date")
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Field(if (type == TxnType.INCOME) "From (optional)" else if (type == TxnType.TRANSFER) "Note (optional)" else "Paid to (optional)", note, { note = it })
+
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Chip("📅  " + dayLabel(ts.toLocalDate()), false, { pickDate = true })
-            if (isNew) Chip("🔁  Repeat every month", repeat, { repeat = !repeat })
-        }
-        if (repeat) {
-            Text(
-                "Kosh will add this again on day ${ts.toLocalDate().dayOfMonth} of each month. Manage these in Settings → Recurring.",
-                color = K.dim, style = MaterialTheme.typography.bodySmall,
-            )
+            if (type == TxnType.EXPENSE && value > 0 && onSplit != null) {
+                Chip(if (splitting) "✕ Cancel split" else "✂️ Split", splitting, {
+                    if (!splitting) {
+                        val half = Math.rint(value * 50) / 100.0
+                        val rest = (value - half).coerceAtLeast(0.0)
+                        val c1 = chosen ?: data.expenseCategories.firstOrNull()?.name ?: Special.OTHER
+                        val c2 = data.expenseCategories.firstOrNull { it.name != c1 }?.name ?: c1
+                        splits = listOf(SplitDraft(half.editable(), c1), SplitDraft(rest.editable(), c2))
+                        splitting = true
+                    } else {
+                        splitting = false
+                    }
+                })
+            }
+            val moreLabel = when {
+                showMore -> "Hide extras"
+                extraCount > 0 -> "Tags, proof & repeat ($extraCount)"
+                else -> "＋ Tags, proof & repeat"
+            }
+            Chip(moreLabel, showMore || extraCount > 0, { showMore = !showMore })
         }
 
-        ProofPicker(
-            photo, { photo = it },
-            hint = if (lending) "A photo of a signed note, a chat, or a payment screenshot, kept as proof." else null,
-        )
+        AnimatedVisibility(
+            visible = showMore,
+            enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+            exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (isNew && !splitting) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Chip("🔁  Repeat every month", repeat, { repeat = !repeat })
+                    }
+                    if (repeat) {
+                        Text(
+                            "Kosh will add this again on day ${ts.toLocalDate().dayOfMonth} of each month. Manage these in Settings → Recurring.",
+                            color = K.dim, style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Field("Tags (optional, separate with commas)", tags, { tags = it })
+                val presentTags = cleanTags(tags)?.split(',') ?: emptyList()
+                val suggested = (listOf("one-off") + data.allTags).distinct().filter { it !in presentTags }.take(6)
+                if (suggested.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        suggested.forEach { t -> Chip("#$t", false, { tags = if (tags.isBlank()) t else tags.trimEnd().trimEnd(',') + ", $t" }) }
+                    }
+                }
+                if (!splitting) {
+                    ProofPicker(
+                        photo, { photo = it },
+                        hint = if (lending) "A photo of a signed note, a chat, or a payment screenshot, kept as proof." else null,
+                    )
+                }
+            }
+        }
 
         val repeats = remember(initial, data.txns) { if (isNew || initial == null) emptyList() else Dedup.repeats(initial, data.txns) }
         if (repeats.isNotEmpty()) {
@@ -310,42 +552,6 @@ fun TxnSheet(
                 initial!!.rawText!!, color = K.dim, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(K.surfaceHi).padding(12.dp),
             )
-        }
-
-        Spacer(Modifier.height(2.dp))
-        PrimaryButton("Save", enabled = valid, onClick = {
-            val base = initial ?: Txn(amount = value, type = type, category = "", timestamp = ts)
-            val common = base.copy(
-                amount = value, type = type, timestamp = ts, personId = null, holdingId = null, tags = cleanTags(tags), photo = photo,
-            )
-            val saved = when {
-                type != TxnType.TRANSFER -> common.copy(note = note.trim(), accountId = accountId, toAccountId = null, category = chosen!!)
-                link == 1 -> common.copy(
-                    // The account is on the side the money leaves from, or arrives at.
-                    accountId = accountId.takeIf { outward }, toAccountId = accountId.takeIf { !outward },
-                    // A new person gets their id when they are added, just before this is saved.
-                    personId = if (addingPerson) null else personId, category = if (outward) Special.TO_PERSON else Special.FROM_PERSON,
-                    note = note.trim().ifBlank { if (outward) "Given to $personName" else "Received from $personName" },
-                )
-                link == 2 -> common.copy(
-                    accountId = accountId.takeIf { outward }, toAccountId = accountId.takeIf { !outward },
-                    holdingId = holdingId, category = if (outward) Special.INVEST else Special.REDEEM,
-                    note = note.trim().ifBlank { if (outward) "Invested in ${holding!!.name}" else "Withdrawn from ${holding!!.name}" },
-                )
-                else -> common.copy(
-                    note = note.trim(), accountId = accountId, toAccountId = toId,
-                    category = when {
-                        // Money moved onto a credit card is a bill payment, never spending.
-                        data.accountMap[toId]?.type == AccountType.CREDIT_CARD -> Special.CARD_PAYMENT
-                        initial?.type == TxnType.TRANSFER && initial.personId == null && initial.holdingId == null -> initial.category
-                        else -> Special.TRANSFER
-                    },
-                )
-            }
-            onSave(saved, repeat, newName.takeIf { lending && addingPerson })
-        })
-        if (!isNew) {
-            DangerText("Delete transaction", { onDelete(initial!!) }, Modifier.align(Alignment.CenterHorizontally))
         }
     }
 

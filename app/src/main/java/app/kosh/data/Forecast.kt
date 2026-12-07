@@ -65,33 +65,48 @@ data class Debt(
  */
 object Forecast {
     private fun Txn.isSpend() = type == TxnType.EXPENSE
+    private fun Txn.isOneOff() = tagList().any { it == "one-off" || it == "oneoff" }
+    private fun Txn.netSpendFor(category: String? = null): Double = when {
+        type == TxnType.EXPENSE && (category == null || this.category == category) -> amount
+        type == TxnType.INCOME && refundFor != null && (category == null || refundFor == category) -> -amount
+        else -> 0.0
+    }
     private fun dayIn(m: YearMonth, day: Int): LocalDate = m.atDay(minOf(day, m.lengthOfMonth()))
 
-    /** The full months before [today]'s month that have any transactions, most recent first, at most [max]. */
+    /**
+     * The full months before [today]'s month that have any transactions, most recent first, at most [max].
+     * Drops a very partial earliest month (first transaction after the 18th) when at least one fuller month exists.
+     */
     private fun pastMonths(data: AppData, today: LocalDate, max: Int = 3): List<YearMonth> {
-        val earliest = data.txns.lastOrNull()?.month() ?: return emptyList()
+        val earliestTxn = data.txns.minByOrNull { it.timestamp } ?: return emptyList()
+        val earliestDate = earliestTxn.date()
+        val earliest = YearMonth.from(earliestDate)
         val current = YearMonth.from(today)
-        return (1..max).map { current.minusMonths(it.toLong()) }.filter { it >= earliest }
+        val months = (1..max).map { current.minusMonths(it.toLong()) }.filter { it >= earliest }
+        return if (months.size >= 2 && earliestDate.dayOfMonth > 18 && months.last() == earliest) {
+            months.dropLast(1)
+        } else months
     }
 
     /**
      * What [pick] typically adds up to over the part of a month that is still to come, averaged over recent
-     * months. With no history it falls back to this month's pace.
+     * months (skipping transactions tagged #one-off). With no history it falls back to this month's pace.
      */
     private fun restOfMonth(data: AppData, today: LocalDate, soFar: Double, pick: (Txn) -> Double): Double {
         val past = pastMonths(data, today)
         val current = YearMonth.from(today)
         if (past.isEmpty()) {
             val left = current.lengthOfMonth() - today.dayOfMonth
-            return soFar / today.dayOfMonth * left
+            return (soFar / today.dayOfMonth * left).coerceAtLeast(0.0)
         }
         val day = today.dayOfMonth
         var sum = 0.0
         for (t in data.txns) {
+            if (t.isOneOff()) continue
             val m = t.month()
             if (m in past && t.date() > dayIn(m, day)) sum += pick(t)
         }
-        return sum / past.size
+        return (sum / past.size).coerceAtLeast(0.0)
     }
 
     /** Every category that has a budget, with where it stands and where it is heading. Worst first. */
@@ -101,7 +116,7 @@ object Forecast {
         return data.categories.mapNotNull { c ->
             val budget = c.budget?.takeIf { it > 0 } ?: return@mapNotNull null
             val used = spent[c.name] ?: 0.0
-            val projected = used + restOfMonth(data, today, used) { if (it.isSpend() && it.category == c.name) it.amount else 0.0 }
+            val projected = used + restOfMonth(data, today, used) { it.netSpendFor(c.name) }
             line(c.name, c.emoji, budget, used, projected, today)
         }.sortedWith(compareByDescending<BudgetLine> { it.status.ordinal }.thenByDescending { it.spent / it.budget })
     }
@@ -110,7 +125,7 @@ object Forecast {
     fun overall(data: AppData, today: LocalDate = LocalDate.now()): BudgetLine? {
         val budget = data.totalBudget ?: return null
         val used = data.spent(YearMonth.from(today))
-        val projected = used + restOfMonth(data, today, used) { if (it.isSpend()) it.amount else 0.0 }
+        val projected = used + restOfMonth(data, today, used) { it.netSpendFor() }
         return line("All spending", "🧮", budget, used, projected, today)
     }
 
@@ -150,8 +165,12 @@ object Forecast {
     fun cashFlow(data: AppData, today: LocalDate = LocalDate.now(), ahead: Int = 2): CashFlow {
         val start = data.accounts.sumOf { data.balance(it) }
         fun known(id: Long?) = id != null && data.accountMap.containsKey(id)
-        fun income(t: Txn) = if (t.type == TxnType.INCOME && known(t.accountId)) t.amount else 0.0
-        fun spend(t: Txn) = if (t.type == TxnType.EXPENSE && known(t.accountId)) t.amount else 0.0
+        fun income(t: Txn) = if (t.type == TxnType.INCOME && t.refundFor == null && known(t.accountId)) t.amount else 0.0
+        fun spend(t: Txn) = when {
+            t.type == TxnType.EXPENSE && known(t.accountId) -> t.amount
+            t.type == TxnType.INCOME && t.refundFor != null && known(t.accountId) -> -t.amount
+            else -> 0.0
+        }
         // Money moved to or from somewhere that is not one of the accounts: investments, people, untracked accounts.
         fun other(t: Txn): Double {
             if (t.type != TxnType.TRANSFER || t.accountId == t.toAccountId) return 0.0
@@ -161,7 +180,7 @@ object Forecast {
         val past = pastMonths(data, today)
         val current = YearMonth.from(today)
         fun typical(pick: (Txn) -> Double): Double =
-            if (past.isEmpty()) 0.0 else data.txns.sumOf { if (it.month() in past) pick(it) else 0.0 } / past.size
+            if (past.isEmpty()) 0.0 else data.txns.sumOf { if (!it.isOneOff() && it.month() in past) pick(it) else 0.0 } / past.size
         fun soFar(pick: (Txn) -> Double) = data.txns.sumOf { if (it.month() == current) pick(it) else 0.0 }
 
         val months = ArrayList<MonthFlow>()
@@ -190,14 +209,20 @@ object Forecast {
         val now = HashMap<String, Double>()
         val then = HashMap<String, Double>()
         for (t in data.txns) {
-            if (!t.isSpend()) continue
+            val cat: String
+            val delta: Double
+            when {
+                t.isSpend() -> { cat = t.category; delta = t.amount }
+                t.type == TxnType.INCOME && t.refundFor != null -> { cat = t.refundFor; delta = -t.amount }
+                else -> continue
+            }
             val m = t.month()
-            if (m == current) now[t.category] = (now[t.category] ?: 0.0) + t.amount
-            else if (m == previous && t.date() <= cutoff) then[t.category] = (then[t.category] ?: 0.0) + t.amount
+            if (m == current) now[cat] = (now[cat] ?: 0.0) + delta
+            else if (m == previous && t.date() <= cutoff) then[cat] = (then[cat] ?: 0.0) + delta
         }
-        val categories = (now.keys + then.keys).map { Triple(it, now[it] ?: 0.0, then[it] ?: 0.0) }
+        val categories = (now.keys + then.keys).map { Triple(it, (now[it] ?: 0.0).coerceAtLeast(0.0), (then[it] ?: 0.0).coerceAtLeast(0.0)) }
             .sortedByDescending { abs(it.second - it.third) }
-        return Comparison(today.dayOfMonth, now.values.sum(), then.values.sum(), categories)
+        return Comparison(today.dayOfMonth, now.values.sum().coerceAtLeast(0.0), then.values.sum().coerceAtLeast(0.0), categories)
     }
 
     /** Spending for each of the last [count] months, split into the [top] biggest categories plus "Everything else". */
@@ -206,11 +231,17 @@ object Forecast {
         val totals = HashMap<String, Double>()
         val grid = HashMap<Pair<YearMonth, String>, Double>()
         for (t in data.txns) {
-            if (!t.isSpend()) continue
+            val cat: String
+            val delta: Double
+            when {
+                t.isSpend() -> { cat = t.category; delta = t.amount }
+                t.type == TxnType.INCOME && t.refundFor != null -> { cat = t.refundFor; delta = -t.amount }
+                else -> continue
+            }
             val m = t.month()
             if (m !in months) continue
-            totals[t.category] = (totals[t.category] ?: 0.0) + t.amount
-            grid[m to t.category] = (grid[m to t.category] ?: 0.0) + t.amount
+            totals[cat] = (totals[cat] ?: 0.0) + delta
+            grid[m to cat] = (grid[m to cat] ?: 0.0) + delta
         }
         val names = totals.entries.sortedByDescending { it.value }.take(top).map { it.key }
         val hasRest = totals.size > names.size
@@ -314,3 +345,44 @@ data class GoalProgress(
     /** What it has actually been growing by each month lately. */
     val pacePerMonth: Double?,
 )
+
+/** Simple compound-interest valuation helper for FDs, RDs, PPF/EPF, and SGBs. */
+object HoldingMath {
+    fun accruedValue(
+        kind: HoldingKind,
+        invested: Double,
+        ratePercent: Double?,
+        startDate: LocalDate?,
+        maturityDate: LocalDate? = null,
+        monthly: Double? = null,
+        today: LocalDate = LocalDate.now(),
+    ): Double? {
+        if (kind.liability || ratePercent == null || ratePercent <= 0.0 || startDate == null) return null
+        val end = if (maturityDate != null && maturityDate < today) maturityDate else today
+        val days = java.time.temporal.ChronoUnit.DAYS.between(startDate, end)
+        if (days <= 0L) return null
+        val years = days / 365.25
+        val r = ratePercent / 100.0
+        val quarterly = kind == HoldingKind.FD
+        if (monthly != null && monthly > 0.0) {
+            val n = (days / 30.4375).toInt().coerceAtLeast(1)
+            var total = 0.0
+            for (i in 0 until n) {
+                val mYears = (n - i) / 12.0
+                total += if (quarterly) monthly * Math.pow(1.0 + r / 4.0, 4.0 * mYears)
+                else monthly * Math.pow(1.0 + r, mYears)
+            }
+            val extra = (invested - monthly * n).coerceAtLeast(0.0)
+            if (extra > 0.0) {
+                total += if (quarterly) extra * Math.pow(1.0 + r / 4.0, 4.0 * years) else extra * Math.pow(1.0 + r, years)
+            }
+            return total
+        }
+        if (invested <= 0.0) return null
+        return when {
+            kind == HoldingKind.GOLD -> invested * (1.0 + r * years) // SGB pays simple annual interest
+            quarterly -> invested * Math.pow(1.0 + r / 4.0, 4.0 * years)
+            else -> invested * Math.pow(1.0 + r, years)
+        }
+    }
+}

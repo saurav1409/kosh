@@ -22,3 +22,9 @@ keystore.properties
 # Build output and local caches
 build/
 .kotlin/
+
+# Web app dependencies and build output
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+.firebase/

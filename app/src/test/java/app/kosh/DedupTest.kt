@@ -4,6 +4,7 @@ import app.kosh.capture.AlertParser
 import app.kosh.capture.ParsedAlert
 import app.kosh.data.Dedup
 import app.kosh.data.Source
+import app.kosh.data.Special
 import app.kosh.data.Txn
 import app.kosh.data.TxnType
 import org.junit.Assert.assertEquals
@@ -51,6 +52,25 @@ class DedupTest {
     @Test fun lateEmailForTheSameAccountIsOnePayment() {
         val mail = "HDFC Bank InstaAlerts. Rs.349.00 has been debited from account 4821 to VPA swiggy@icici"
         val r = check(alert(), noon + 5 * 60 * min, Source.NOTIFICATION, mail, listOf(txn(Source.SMS, raw = sms)))
+        assertTrue(r is Dedup.Result.Absorb && r.asSecondAlert)
+    }
+
+    /** A messaging app notification that wraps the SMS text with the sender name is dropped without consuming altText. */
+    @Test fun smsAppNotificationDoesNotConsumeAltTextBeforeEmailArrives() {
+        val msgNotif = "VM-HDFCBK. $sms"
+        val first = txn(Source.SMS, raw = sms)
+        assertEquals(Dedup.Result.Duplicate, check(alert(), noon + 1 * min, Source.NOTIFICATION, msgNotif, listOf(first)))
+        // Because altText is still free, the HDFC email notification that arrives afterwards is absorbed cleanly.
+        val mail = "HDFC Bank InstaAlerts. Dear Customer, Rs.349.00 has been debited from account **4821 to VPA swiggy@icici on 15-11-26."
+        val r = check(alert(), noon + 2 * min, Source.NOTIFICATION, mail, listOf(first))
+        assertTrue(r is Dedup.Result.Absorb && r.asSecondAlert)
+    }
+
+    /** A message notification (e.g. RCS) plus a late HDFC e-mail notification for the same account is still one payment. */
+    @Test fun messageNotificationAndLateEmailNotificationIsOnePayment() {
+        val msgNotif = "HDFC Bank. $sms"
+        val mail = "HDFC Bank InstaAlerts. You have done a UPI txn. Check details! Dear Customer, Rs.349.00 has been debited from account **4821 to VPA swiggy@icici"
+        val r = check(alert(), noon + 4 * 60 * min, Source.NOTIFICATION, mail, listOf(txn(Source.NOTIFICATION, raw = msgNotif)))
         assertTrue(r is Dedup.Result.Absorb && r.asSecondAlert)
     }
 
@@ -139,5 +159,36 @@ class DedupTest {
         assertFalse(AlertParser.looksMissed("VM-HDFCBK", "Rs.999 will be debited from A/c XX4821 on 15-11-26 for NETFLIX autopay."))
         assertFalse(AlertParser.looksMissed("VM-HDFCBK", "Get a pre-approved loan of Rs 5,00,000 on your account 4821. Apply now!"))
         assertFalse(AlertParser.looksMissed("VM-JIOINF", "Your Jio recharge plan expires tomorrow. Recharge now."))
+    }
+
+    @Test fun cardBillBankDebitAndCardReceivedAutoPair() {
+        val bankTxn = Txn(
+            id = 11, amount = 18_250.0, type = TxnType.TRANSFER, accountId = 1, toAccountId = null,
+            category = Special.CARD_PAYMENT, timestamp = noon, source = Source.SMS, rawText = "Sent Rs.18250 to CRED",
+        )
+        val cardAlert = ParsedAlert(18_250.0, TxnType.TRANSFER, "Card bill payment", "5521", true, "HDFC", null, null, cardPayment = true)
+        assertEquals(bankTxn, Dedup.cardBillPair(cardAlert, noon + 2 * 60 * min, accountId = 5, around = listOf(bankTxn)))
+
+        // And in reverse order (card confirmation arrived first, bank alert second)
+        val cardTxn = Txn(
+            id = 12, amount = 18_252.0, type = TxnType.TRANSFER, accountId = null, toAccountId = 5,
+            category = Special.CARD_PAYMENT, timestamp = noon, source = Source.SMS, rawText = "Payment received",
+        )
+        val bankAlert = ParsedAlert(18_250.0, TxnType.EXPENSE, "CRED Club", "4821", false, "HDFC", null, null, cardPayment = false, paysCard = true)
+        assertEquals(cardTxn, Dedup.cardBillPair(bankAlert, noon + 60 * min, accountId = 1, around = listOf(cardTxn)))
+    }
+
+    @Test fun recurringEntryMatchesAlertWithinThreeDays() {
+        val recTxn = Txn(
+            id = 20, amount = 349.0, type = TxnType.EXPENSE, accountId = 1, category = "Food",
+            timestamp = noon, source = Source.MANUAL, recurringId = 4L,
+        )
+        // Weekend shift: bank alert arrives 2 days later -> still absorbed into recurring entry.
+        val twoDaysLater = noon + 2 * 24 * 60 * min
+        val r = check(alert(), twoDaysLater, Source.SMS, sms, listOf(recTxn))
+        assertTrue(r is Dedup.Result.Absorb && !r.asSecondAlert)
+        // 5 days later -> stays separate.
+        val fiveDaysLater = noon + 5 * 24 * 60 * min
+        assertEquals(Dedup.Result.New, check(alert(), fiveDaysLater, Source.SMS, sms, listOf(recTxn)))
     }
 }

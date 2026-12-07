@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android's own phone backup (Android 11 and older). The vault and its key stay out: the vault file is
+     encrypted with a key that never leaves this phone, so a copy restored elsewhere could not be read.
+     Sync bookkeeping stays out too, so a restored phone starts sync from scratch instead of trusting it. -->
+<full-backup-content>
+    <exclude domain="file" path="kosh_vault.json" />
+    <exclude domain="file" path="sync/" />
+    <exclude domain="sharedpref" path="vault_keys.xml" />
+</full-backup-content>

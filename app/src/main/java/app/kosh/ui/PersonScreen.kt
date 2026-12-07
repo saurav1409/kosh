@@ -97,20 +97,20 @@ fun PersonScreen(
                         }
                     )
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        money(abs(person.amount)), style = MaterialTheme.typography.displaySmall, maxLines = 1,
+                    FittedText(
+                        moneyUi(abs(person.amount)), style = MaterialTheme.typography.displaySmall,
                         color = if (person.amount >= 0) K.pos else K.neg,
                     )
                     if (history.isNotEmpty()) {
                         Spacer(Modifier.height(14.dp))
-                        Row {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Column(Modifier.weight(1f)) {
                                 Label("You gave")
-                                Text(money(gave), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
+                                FittedText(moneyUi(gave), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
                             }
                             Column(Modifier.weight(1f)) {
                                 Label("You got")
-                                Text(money(got), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
+                                FittedText(moneyUi(got), style = MaterialTheme.typography.titleMedium.merge(MoneyStyle))
                             }
                         }
                     }
@@ -153,7 +153,7 @@ fun PersonScreen(
                                     Text("Entered by hand", color = K.dim, style = MaterialTheme.typography.bodySmall)
                                 }
                                 Text(
-                                    if (stored.amount >= 0) "owes ${money(stored.amount)}" else "you owe ${money(-stored.amount)}",
+                                    if (stored.amount >= 0) "owes ${moneyUi(stored.amount)}" else "you owe ${moneyUi(-stored.amount)}",
                                     color = K.dim, style = MaterialTheme.typography.bodyMedium,
                                 )
                             }
@@ -217,13 +217,13 @@ private fun HistoryRow(t: Txn, after: Double, data: AppData, onClick: () -> Unit
         Spacer(Modifier.width(10.dp))
         Column(horizontalAlignment = Alignment.End) {
             Text(
-                (if (gave) "−" else "+") + money(t.amount),
+                (if (gave) "−" else "+") + moneyUi(t.amount),
                 style = MaterialTheme.typography.bodyLarge.merge(MoneyStyle), color = if (gave) K.neg else K.pos,
             )
             Text(
                 when {
-                    after > 0.004 -> "owes ${money(after)}"
-                    after < -0.004 -> "you owe ${money(-after)}"
+                    after > 0.004 -> "owes ${moneyUi(after)}"
+                    after < -0.004 -> "you owe ${moneyUi(-after)}"
                     else -> "settled"
                 },
                 color = K.dim, style = MaterialTheme.typography.bodySmall,

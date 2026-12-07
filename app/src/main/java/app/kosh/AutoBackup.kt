@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
-import app.kosh.data.Repo
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -63,7 +62,7 @@ object AutoBackup {
      * Writes a backup if one is due (or always, with [force]). Returns null when nothing was due or the
      * feature is off, otherwise a one-line result.
      */
-    suspend fun run(context: Context, repo: Repo, force: Boolean = false): String? {
+    suspend fun run(context: Context, force: Boolean = false): String? {
         val p = prefs(context)
         val folder = p.getString("folder", null)?.let(Uri::parse) ?: return null
         if (!force && System.currentTimeMillis() - p.getLong("last", 0L) < EVERY_MS) return null
@@ -72,7 +71,8 @@ object AutoBackup {
                 ?: error("Kosh can no longer write to that folder. Choose it again.")
             val day = DateTimeFormatter.ISO_LOCAL_DATE.format(Instant.now().atZone(ZoneId.systemDefault()))
             val name = "$PREFIX$day.json"
-            val json = repo.exportJson()
+            // Every currency and the (sealed) vault, not just the one open in the app.
+            val (json, vaultIncluded) = (context.applicationContext as KoshApp).fullBackupJson()
             dir.findFile(name)?.delete()
             val file = dir.createFile("application/json", name) ?: error("Couldn't create a file in that folder.")
             context.contentResolver.openOutputStream(file.uri, "wt")!!.use { it.write(json.toByteArray()) }
@@ -82,7 +82,7 @@ object AutoBackup {
                 .sortedByDescending { it.name }.drop(KEEP).forEach { it.delete() }
 
             p.edit().putLong("last", System.currentTimeMillis()).remove("error").apply()
-            "Backup saved to ${dir.name ?: "your folder"}"
+            "Backup saved to ${dir.name ?: "your folder"}" + (context.applicationContext as KoshApp).vaultNote(vaultIncluded)
         }.getOrElse { e ->
             val msg = e.message ?: e.javaClass.simpleName
             p.edit().putString("error", msg).apply()

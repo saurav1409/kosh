@@ -22,6 +22,7 @@ interface KoshDao {
     @Query("SELECT * FROM missed_alerts WHERE dismissed = 0 ORDER BY timestamp DESC") fun missed(): Flow<List<MissedAlert>>
     @Query("SELECT * FROM recurring ORDER BY dayOfMonth, id") fun recurring(): Flow<List<Recurring>>
     @Query("SELECT * FROM settings") fun settings(): Flow<List<Setting>>
+    @Query("SELECT * FROM merchant_rules ORDER BY merchant") fun rules(): Flow<List<MerchantRule>>
 
     @Query("SELECT * FROM accounts") suspend fun accountsNow(): List<Account>
     @Query("SELECT * FROM txns") suspend fun txnsNow(): List<Txn>
@@ -67,6 +68,7 @@ interface KoshDao {
     @Delete suspend fun delete(p: Person)
     @Delete suspend fun delete(a: Account)
     @Delete suspend fun delete(c: Category)
+    @Delete suspend fun delete(r: MerchantRule)
 
     @Query("UPDATE txns SET accountId = NULL WHERE accountId = :id") suspend fun detachFrom(id: Long)
     @Query("UPDATE txns SET toAccountId = NULL WHERE toAccountId = :id") suspend fun detachTo(id: Long)
@@ -115,15 +117,15 @@ interface KoshDao {
         Account::class, Txn::class, Category::class, Holding::class, Person::class, NwPoint::class, MerchantRule::class,
         MissedAlert::class, Recurring::class, Setting::class,
     ],
-    version = 8,
+    version = 10,
     exportSchema = false,
 )
 abstract class KoshDb : RoomDatabase() {
     abstract fun dao(): KoshDao
 
     companion object {
-        fun open(context: Context): KoshDb =
-            Room.databaseBuilder(context.applicationContext, KoshDb::class.java, "kosh.db")
+        fun open(context: Context, dbName: String = "kosh.db"): KoshDb =
+            Room.databaseBuilder(context.applicationContext, KoshDb::class.java, dbName)
                 .addMigrations(object : androidx.room.migration.Migration(1, 2) {
                     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                         db.execSQL("ALTER TABLE accounts ADD COLUMN statementDay INTEGER")
@@ -167,6 +169,22 @@ abstract class KoshDb : RoomDatabase() {
                     override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                         db.execSQL("ALTER TABLE txns ADD COLUMN tags TEXT")
                         db.execSQL("CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(name))")
+                    }
+                }, object : androidx.room.migration.Migration(8, 9) {
+                    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE txns ADD COLUMN refundFor TEXT")
+                        db.execSQL("ALTER TABLE txns ADD COLUMN recurringId INTEGER")
+                        db.execSQL("ALTER TABLE recurring ADD COLUMN cadence TEXT NOT NULL DEFAULT 'MONTHLY'")
+                        db.execSQL("ALTER TABLE recurring ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+                    }
+                }, object : androidx.room.migration.Migration(9, 10) {
+                    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        // Every existing transaction gets its own random sync id (a UUID-shaped hex string).
+                        db.execSQL("ALTER TABLE txns ADD COLUMN syncId TEXT NOT NULL DEFAULT ''")
+                        db.execSQL(
+                            "UPDATE txns SET syncId = lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-' || " +
+                                "hex(randomblob(2)) || '-' || hex(randomblob(2)) || '-' || hex(randomblob(6)))"
+                        )
                     }
                 })
                 .build()

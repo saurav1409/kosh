@@ -4,6 +4,7 @@ import app.kosh.data.Account
 import app.kosh.data.AccountType
 import app.kosh.data.Backup
 import app.kosh.data.BackupContent
+import app.kosh.data.Cadence
 import app.kosh.data.Category
 import app.kosh.data.Holding
 import app.kosh.data.HoldingKind
@@ -34,6 +35,7 @@ class BackupTest {
                 id = 41, amount = 99.75, type = TxnType.TRANSFER, accountId = 7, toAccountId = 8, category = "Investment",
                 note = "SIP", timestamp = 1_763_000_000_000, source = Source.SMS, reviewed = false, rawText = "Rs 99.75 debited",
                 refNo = "UPI123", altText = "second alert", personId = 3, holdingId = 5, tags = "goa-trip,reimbursable", photo = "proof-1.jpg",
+                refundFor = "Shopping", recurringId = 9L,
             ),
         ),
         categories = listOf(Category("Office Chai", "☕", income = true, budget = 1500.0)),
@@ -49,7 +51,7 @@ class BackupTest {
         recurring = listOf(
             Recurring(
                 id = 9, amount = 15000.0, type = TxnType.EXPENSE, accountId = 7, toAccountId = 8, category = "Rent", note = "flat",
-                dayOfMonth = 5, lastPosted = "2026-11", personId = 3, holdingId = 5,
+                dayOfMonth = 5, lastPosted = "2026-11-05", personId = 3, holdingId = 5, cadence = Cadence.QUARTERLY, paused = true,
             ),
         ),
         points = listOf(NwPoint("2026-11-01", 523000.0)),

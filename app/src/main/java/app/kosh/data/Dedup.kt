@@ -32,6 +32,21 @@ object Dedup {
 
     private fun norm(s: String?): String? = s?.lowercase()?.replace(Regex("\\s+"), " ")?.trim()
 
+    /** True when two alert texts are identical, or one wraps the other (e.g. a notification prepending the sender title or expanding a preview). */
+    private fun sameOrWrapped(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        if (a == b) return true
+        val minLen = minOf(a.length, b.length)
+        return minLen >= 25 && (a.contains(b) || b.contains(a))
+    }
+
+    /** Heuristic for bank e-mail alert notifications (e.g. HDFC InstaAlerts), which can lag behind SMS/message alerts by hours. */
+    private fun looksLikeEmailAlert(s: String?): Boolean {
+        val t = norm(s) ?: return false
+        return "instaalerts" in t || "you have done a upi txn" in t || "dear customer," in t ||
+            "dear cardmember" in t || "greetings from" in t || "email alert" in t
+    }
+
     /**
      * @param accountId the existing account the alert points at, if any
      * @param sameAmount transactions of the same amount within about a day and a half of [ts]
@@ -56,10 +71,11 @@ object Dedup {
             if (paid != null) return if (paid.altText == null) Result.Absorb(paid, asSecondAlert = true) else Result.Duplicate
         }
 
-        // 1. The very same text again: an inbox re-scan, or a notification that was re-posted or updated.
+        // 1. The very same text again: an inbox re-scan, a notification that was re-posted/expanded, or an SMS
+        //    repeated as a messaging-app notification with the sender prepended.
         val text = norm(raw)
         if (sameAmount.any { t ->
-                (norm(t.rawText) == text || norm(t.altText) == text) &&
+                (sameOrWrapped(norm(t.rawText), text) || sameOrWrapped(norm(t.altText), text)) &&
                     (abs(t.timestamp - ts) <= SAME_TEXT_WINDOW || p.refNo != null)
             }) return Result.Duplicate
 
@@ -71,11 +87,13 @@ object Dedup {
         fun refFits(t: Txn) = p.refNo == null || t.refNo == null || t.refNo == p.refNo
 
         // 2. Another channel reporting the same payment: SMS + app notification, SMS + e-mail notification, or
-        //    two different apps notifying. Usually minutes apart; an e-mail can lag by hours, so an SMS and a
-        //    notification for the same account may be further apart. Each transaction takes one such second
+        //    message notification + e-mail notification. Usually minutes apart; an e-mail can lag by hours, so
+        //    different channels for the same account may be further apart. Each transaction takes one such second
         //    alert, and the closest in time is chosen, so two real payments of the same amount stay two.
         fun sameAccount(t: Txn) = accountId != null && (t.accountId == accountId || t.toAccountId == accountId)
-        fun window(t: Txn) = if (sameAccount(t) && t.source != source) LATE_ALERT_WINDOW else CROSS_CHANNEL_WINDOW
+        val rawIsEmail = looksLikeEmailAlert(raw)
+        fun differentChannel(t: Txn) = t.source != source || (rawIsEmail != looksLikeEmailAlert(t.rawText))
+        fun window(t: Txn) = if (sameAccount(t) && differentChannel(t)) LATE_ALERT_WINDOW else CROSS_CHANNEL_WINDOW
         val captured = sameAmount.filter { t ->
             (t.source == Source.SMS || t.source == Source.NOTIFICATION) &&
                 !(t.source == Source.SMS && source == Source.SMS) &&
@@ -84,16 +102,35 @@ object Dedup {
         }.minByOrNull { abs(it.timestamp - ts) }
         if (captured != null) return Result.Absorb(captured, asSecondAlert = true)
 
-        // 3. Entered by hand or imported earlier, on the same day, and not yet matched to any alert.
+        // 3. Entered by hand, imported, or auto-posted by a Recurring rule, and not yet matched to any alert.
+        //    Recurring entries match within ±3 days so weekend/holiday debit shifts don't create duplicates.
         val day = Instant.ofEpochMilli(ts).atZone(zone).toLocalDate()
+        val recurringWindow = 3 * 24 * 60 * MINUTE
         val entered = sameAmount.filter { t ->
+            val timeFits = if (t.recurringId != null) abs(t.timestamp - ts) <= recurringWindow
+            else Instant.ofEpochMilli(t.timestamp).atZone(zone).toLocalDate() == day
             (t.source == Source.MANUAL || t.source == Source.IMPORT) && t.rawText == null &&
-                Instant.ofEpochMilli(t.timestamp).atZone(zone).toLocalDate() == day &&
-                directionFits(t) && accountFits(t)
+                timeFits && directionFits(t) && accountFits(t)
         }.minByOrNull { abs(it.timestamp - ts) }
         if (entered != null) return Result.Absorb(entered, asSecondAlert = false)
 
         return Result.New
+    }
+
+    /**
+     * Pairs the two auto-captured alerts of a credit-card bill payment (bank debit to CRED/card + card issuer's
+     * "payment received" alert) into a single Bank → Card transfer, regardless of arrival order.
+     */
+    fun cardBillPair(p: ParsedAlert, ts: Long, accountId: Long?, around: List<Txn>): Txn? {
+        if (accountId == null || (!p.cardPayment && !p.paysCard)) return null
+        val window = 48 * 60 * MINUTE
+        return around.filter { t ->
+            t.type == TxnType.TRANSFER && t.category == Special.CARD_PAYMENT &&
+                (t.source == Source.SMS || t.source == Source.NOTIFICATION) && t.altText == null &&
+                abs(t.amount - p.amount) <= cardTolerance(p.amount) && abs(t.timestamp - ts) <= window &&
+                if (p.cardPayment) t.accountId != null && t.toAccountId == null && t.accountId != accountId
+                else t.accountId == null && t.toAccountId != null && t.toAccountId != accountId
+        }.minByOrNull { abs(it.timestamp - ts) }
     }
 
     /** How far apart a card payment's two alerts may be in amount and still be the same payment. */

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -131,7 +132,7 @@ fun BudgetPanel(data: AppData, onSetBudgets: () -> Unit, run: (suspend Repo.() -
         var value by remember { mutableStateOf(data.settings[Keys.TOTAL_BUDGET]?.toDoubleOrNull()?.editable() ?: "") }
         Sheet("Overall monthly limit", { editingTotal = false }) {
             Text("The most you want to spend in a month across every category. Leave it empty to use your category budgets added together.", color = K.dim)
-            Field("Limit for all spending", value, { value = it }, number = true, prefix = "₹")
+            Field("Limit for all spending", value, { value = it }, number = true, prefix = LocalCurrency.current.symbol)
             PrimaryButton("Save", onClick = {
                 val v = value.toDoubleOrNull()?.takeIf { it > 0 }?.toString()
                 run { setSetting(Keys.TOTAL_BUDGET, v) }
@@ -242,7 +243,7 @@ fun CategoryTrendPanel(data: AppData) {
             rows.forEach { (m, parts) ->
                 Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(mon(m), color = K.dim, style = MaterialTheme.typography.bodySmall)
-                    Text(if (parts.sum() > 0) moneyShort(parts.sum()).removePrefix("₹") else "–", color = K.dim, style = MaterialTheme.typography.labelSmall)
+                    Text(if (parts.sum() > 0) moneyShort(parts.sum()).removePrefix(LocalCurrency.current.symbol) else "–", color = K.dim, style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
@@ -290,18 +291,35 @@ fun DebtPanel(data: AppData) {
         }
         val cards = remember(data.txns, data.accounts) { Forecast.cardDebtByMonth(data) }
         if (cards.any { it.second > 0 }) {
+            var pickedCard by remember(cards) { mutableIntStateOf(-1) }
             Spacer(Modifier.height(16.dp))
             Divider()
             Spacer(Modifier.height(12.dp))
-            Label("Credit card dues at each month end")
-            Spacer(Modifier.height(12.dp))
-            Bars(cards.map { it.second }, K.neg.copy(alpha = 0.55f), K.neg, Modifier.fillMaxWidth().height(70.dp), highlight = cards.lastIndex)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("Credit card dues at each month end", Modifier.weight(1f))
+                if (pickedCard in cards.indices) {
+                    val (m, v) = cards[pickedCard]
+                    Text(
+                        "${mon(m)} · ${money(Math.rint(v))}",
+                        color = K.neg, style = MaterialTheme.typography.bodySmall.merge(MoneyStyle),
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Bars(
+                cards.map { it.second }, K.neg.copy(alpha = 0.55f), K.neg,
+                Modifier.fillMaxWidth().height(74.dp),
+                highlight = cards.lastIndex,
+                selected = pickedCard,
+                onSelect = { pickedCard = it },
+            )
             Spacer(Modifier.height(6.dp))
             Row {
-                cards.forEach { (m, v) ->
+                cards.forEachIndexed { i, (m, v) ->
+                    val on = i == pickedCard
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(mon(m), color = K.dim, style = MaterialTheme.typography.bodySmall)
-                        Text(if (v > 0) moneyShort(v).removePrefix("₹") else "–", color = K.dim, style = MaterialTheme.typography.labelSmall)
+                        Text(mon(m), color = if (on) K.neg else K.dim, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, style = MaterialTheme.typography.bodySmall)
+                        Text(if (v > 0) moneyShort(v).removePrefix(LocalCurrency.current.symbol) else "–", color = if (on) K.text else K.dim, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -311,7 +329,7 @@ fun DebtPanel(data: AppData) {
 
 /** Income, spending and what was left over for each of the last six months. */
 @Composable
-fun MonthTable(data: AppData) {
+fun MonthTable(data: AppData, highlighted: java.time.YearMonth? = null) {
     val now = java.time.YearMonth.now()
     val months = (5 downTo 0).map { now.minusMonths(it.toLong()) }
     Column {
@@ -325,8 +343,15 @@ fun MonthTable(data: AppData) {
             val inn = data.earned(m)
             val out = data.spent(m)
             if (inn <= 0 && out <= 0) return@forEach
-            Row(Modifier.padding(top = 8.dp)) {
-                Text(mon(m), Modifier.weight(0.7f), color = K.dim)
+            val on = m == highlighted
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (on) K.surfaceHi else Color.Transparent)
+                    .padding(horizontal = if (on) 6.dp else 0.dp, vertical = if (on) 4.dp else 2.dp),
+            ) {
+                Text(mon(m), Modifier.weight(0.7f), color = if (on) K.accent else K.dim, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                 Text(moneyShort(inn), Modifier.weight(1f), textAlign = TextAlign.End, style = MaterialTheme.typography.bodyMedium.merge(MoneyStyle))
                 Text(moneyShort(out), Modifier.weight(1f), textAlign = TextAlign.End, style = MaterialTheme.typography.bodyMedium.merge(MoneyStyle))
                 Text(
