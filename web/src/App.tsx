@@ -10,12 +10,14 @@ import {
 } from 'firebase/auth';
 import {
   CalendarDays,
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
   Eye,
   EyeOff,
   Home,
+  Lock,
   LogOut,
   Moon,
   Pencil,
@@ -36,6 +38,7 @@ import { InsightsPage } from './InsightsPage';
 import { OverviewPage } from './OverviewPage';
 import { SettingsPage } from './SettingsPage';
 import { VaultPage } from './VaultPage';
+import { StatementPage } from './StatementPage';
 import { saveMonthTxns, saveVaultItems, saveWorkspaceMeta, subscribeVault, subscribeWorkspaces } from './sync';
 import { parseVaultPayload, VaultItem } from './vaultTypes';
 import { VaultUnlock } from './VaultUnlock';
@@ -78,7 +81,13 @@ export default function App() {
   const [vaultKey, setVaultKey] = useState<VaultKey | null>(null);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [activeCode, setActiveCode] = useState<string>('INR');
-  const [page, setPage] = useState<Page>('overview');
+  const [page, setPageRaw] = useState<Page>('overview');
+  // The account whose statement is open, shown in place of the current page until you leave it.
+  const [statementId, setStatementId] = useState<number | null>(null);
+  const setPage = (p: Page) => {
+    setStatementId(null);
+    setPageRaw(p);
+  };
   const [month, setMonth] = useState<string>(() => monthKeyOf(Date.now()));
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'ALL' | TxnType>('ALL');
@@ -154,6 +163,40 @@ export default function App() {
     })();
     return () => { cancelled = true; };
   }, [vaultPayload, vaultKey]);
+
+  // Auto-lock the unlocked vault after 10 minutes of inactivity in this tab.
+  useEffect(() => {
+    if (!vaultKey) return;
+    const IDLE_MS = 10 * 60 * 1000;
+    let timer = window.setTimeout(() => {
+      setVaultKey(null);
+      setVaultItems([]);
+      setVaultOpen(false);
+      showToast('Vault auto-locked after 10 minutes of inactivity');
+    }, IDLE_MS);
+    const reset = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        setVaultKey(null);
+        setVaultItems([]);
+        setVaultOpen(false);
+        showToast('Vault auto-locked after 10 minutes of inactivity');
+      }, IDLE_MS);
+    };
+    const events: (keyof WindowEventMap)[] = ['mousemove', 'keydown', 'pointerdown', 'scroll'];
+    events.forEach((ev) => window.addEventListener(ev, reset, { passive: true }));
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, reset));
+    };
+  }, [vaultKey]);
+
+  const lockVaultNow = () => {
+    setVaultKey(null);
+    setVaultItems([]);
+    setVaultOpen(false);
+    showToast('Vault locked');
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -273,6 +316,16 @@ export default function App() {
             >
               {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
             </button>
+            {vaultKey && vaultOpen && (
+              <button
+                className="btn btn-ghost"
+                style={{ flex: 1, padding: '8px 10px', color: 'var(--accent)' }}
+                onClick={lockVaultNow}
+                title="Lock vault now"
+              >
+                <Lock size={16} />
+              </button>
+            )}
           </div>
           <div className="dim" style={{ fontSize: 12, padding: '0 4px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {user.email}
@@ -312,6 +365,8 @@ export default function App() {
             ws={ws}
             page={page}
             onPage={setPage}
+            statementId={statementId}
+            onOpenStatement={setStatementId}
             month={month}
             onMonth={setMonth}
             query={query}
@@ -330,6 +385,23 @@ export default function App() {
             onAddAccount={() => setEditingAccount('new')}
             onEditHolding={(h) => setEditingHolding(h)}
             onAddHolding={() => setEditingHolding('new')}
+            onSaveHoldingsBulk={async (updatedMap) => {
+              const deltas = deriveWorkspace(ws).holdingDeltas;
+              const nextHoldings = ws.meta.holdings.map((h) => {
+                const edited = updatedMap[h.id];
+                if (!edited) return h;
+                const d = deltas.get(h.id) || 0;
+                const isLoan = Boolean(HOLDING_KINDS[edited.kind]?.liability);
+                return {
+                  ...edited,
+                  invested: isLoan ? edited.invested : edited.invested - d,
+                  currentValue: isLoan ? edited.currentValue + d : edited.currentValue - d,
+                };
+              });
+              await saveWorkspaceMeta(user.uid, ws.currency, { ...ws.meta, holdings: nextHoldings });
+              const n = Object.keys(updatedMap).length;
+              showToast(`Saved ${n} ${n === 1 ? 'investment' : 'investments'} & synced`);
+            }}
             onSaveCategory={async (nextCat, prevName) => {
               const renamed = prevName !== null && prevName !== nextCat.name;
               const nextCategories =
@@ -682,8 +754,11 @@ function WorkspaceView({
   onAddAccount,
   onEditHolding,
   onAddHolding,
+  onSaveHoldingsBulk,
   onSaveCategory,
   onDeleteCategory,
+  statementId,
+  onOpenStatement,
 }: {
   uid: string;
   userEmail: string | null;
@@ -708,12 +783,20 @@ function WorkspaceView({
   onAddAccount: () => void;
   onEditHolding: (h: Holding) => void;
   onAddHolding: () => void;
+  onSaveHoldingsBulk: (updated: Record<number, Holding>) => Promise<void>;
   onSaveCategory: (cat: Category, prevName: string | null) => Promise<void>;
   onDeleteCategory: (cat: Category) => Promise<void>;
+  statementId: number | null;
+  onOpenStatement: (id: number | null) => void;
 }) {
   const cur = ws.currency;
   const derived = useMemo(() => deriveWorkspace(ws), [ws]);
   const currentMonthKey = monthKeyOf(Date.now());
+
+  const [invKindFilter, setInvKindFilter] = useState<'ALL' | HoldingKind>('ALL');
+  const [quickEdit, setQuickEdit] = useState(false);
+  const [invDrafts, setInvDrafts] = useState<Record<number, Holding>>({});
+  const [savingBulk, setSavingBulk] = useState(false);
 
   const [invSort, setInvSort] = useState<{
     col: 'name' | 'kind' | 'institution' | 'reference' | 'invested' | 'currentValue' | 'rate' | 'maturityDate';
@@ -728,8 +811,19 @@ function WorkspaceView({
     });
   };
 
+  const allInvestments = useMemo(
+    () => derived.holdings.filter((h) => !HOLDING_KINDS[h.kind]?.liability),
+    [derived.holdings],
+  );
+
+  const invKindsPresent = useMemo(() => {
+    const counts = new Map<HoldingKind, number>();
+    for (const h of allInvestments) counts.set(h.kind, (counts.get(h.kind) || 0) + 1);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [allInvestments]);
+
   const investments = useMemo(() => {
-    const raw = derived.holdings.filter((h) => !HOLDING_KINDS[h.kind]?.liability);
+    const raw = invKindFilter === 'ALL' ? allInvestments : allInvestments.filter((h) => h.kind === invKindFilter);
     const mult = invSort.dir === 'asc' ? 1 : -1;
     return [...raw].sort((a, b) => {
       const cmpStr = (x?: string | null, y?: string | null) => {
@@ -765,7 +859,7 @@ function WorkspaceView({
           return cmpStr(a.maturityDate, b.maturityDate);
       }
     });
-  }, [derived.holdings, invSort]);
+  }, [allInvestments, invKindFilter, invSort]);
 
   const monthHeader = (title: string, showMonth = true) => (
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20, gap: 12, flexWrap: 'wrap' }}>
@@ -789,6 +883,22 @@ function WorkspaceView({
     </div>
   );
 
+  const statementAccount = statementId != null ? derived.accountMap.get(statementId) : undefined;
+  if (statementAccount) {
+    return (
+      <StatementPage
+        key={statementAccount.id}
+        ws={ws}
+        derived={derived}
+        account={statementAccount}
+        hidden={hidden}
+        onBack={() => onOpenStatement(null)}
+        onEditAccount={onEditAccount}
+        onEditTxn={onEditTxn}
+      />
+    );
+  }
+
   if (page === 'overview') {
     return (
       <OverviewPage
@@ -798,7 +908,7 @@ function WorkspaceView({
         hidden={hidden}
         header={monthHeader(`Overview · ${cur.code}`)}
         onEditTxn={onEditTxn}
-        onEditAccount={onEditAccount}
+        onOpenAccount={(a) => onOpenStatement(a.id)}
         onNavigate={(nextPage) => onPage(nextPage)}
         onFilterCategory={(cat) => {
           const [y, m] = month.split('-').map(Number);
@@ -942,7 +1052,7 @@ function WorkspaceView({
                 ? 'Wallet'
                 : 'Bank';
             return (
-              <div key={a.id} className="row-item" onClick={() => onEditAccount(a)}>
+              <div key={a.id} className="row-item" onClick={() => onOpenStatement(a.id)} title={`Open ${a.name} statement`}>
                 <span style={{ fontSize: 20 }}>{icon}</span>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -961,7 +1071,17 @@ function WorkspaceView({
                 <div className={`tnum ${bal < 0 ? 'neg' : ''}`} style={{ fontWeight: 600 }}>
                   {formatMoney(bal, cur, hidden)}
                 </div>
-                <Pencil size={13} className="dim" style={{ flexShrink: 0 }} />
+                <button
+                  className="btn btn-ghost"
+                  style={{ padding: 6, flexShrink: 0 }}
+                  title={`Edit ${a.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onEditAccount(a);
+                  }}
+                >
+                  <Pencil size={13} className="dim" />
+                </button>
               </div>
             );
           })}
@@ -1005,22 +1125,93 @@ function WorkspaceView({
       </div>
 
       <div className="panel">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, gap: 12, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 12, flexWrap: 'wrap' }}>
           <div>
-            <div className="label">Investments ({investments.length})</div>
+            <div className="label">
+              Investments ({investments.length}
+              {invKindFilter !== 'ALL' ? ` of ${allInvestments.length}` : ''})
+            </div>
             <div className="tnum" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
               {formatMoney(investments.reduce((s, h) => s + h.currentValue, 0), cur, hidden)}
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn btn-ghost" onClick={exportCsv}>
-              <Download size={15} /> CSV
-            </button>
-            <button className="btn btn-primary" onClick={onAddHolding}>
-              <Plus size={15} /> Add investment
-            </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {quickEdit ? (
+              <>
+                <button
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setQuickEdit(false);
+                    setInvDrafts({});
+                  }}
+                  disabled={savingBulk}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="btn btn-primary"
+                  disabled={savingBulk || Object.keys(invDrafts).length === 0}
+                  onClick={async () => {
+                    setSavingBulk(true);
+                    try {
+                      await onSaveHoldingsBulk(invDrafts);
+                      setInvDrafts({});
+                      setQuickEdit(false);
+                    } finally {
+                      setSavingBulk(false);
+                    }
+                  }}
+                >
+                  <Check size={15} />{' '}
+                  {savingBulk
+                    ? 'Saving…'
+                    : `Save ${Object.keys(invDrafts).length} ${Object.keys(invDrafts).length === 1 ? 'change' : 'changes'}`}
+                </button>
+              </>
+            ) : (
+              <>
+                {allInvestments.length > 0 && (
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      setInvDrafts({});
+                      setQuickEdit(true);
+                    }}
+                  >
+                    <Pencil size={14} /> Quick edit
+                  </button>
+                )}
+                <button className="btn btn-ghost" onClick={exportCsv}>
+                  <Download size={15} /> CSV
+                </button>
+                <button className="btn btn-primary" onClick={onAddHolding}>
+                  <Plus size={15} /> Add investment
+                </button>
+              </>
+            )}
           </div>
         </div>
+
+        {invKindsPresent.length > 1 && (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
+            <button
+              className={`chip ${invKindFilter === 'ALL' ? 'active' : ''}`}
+              onClick={() => setInvKindFilter('ALL')}
+            >
+              All ({allInvestments.length})
+            </button>
+            {invKindsPresent.map(([k, count]) => (
+              <button
+                key={k}
+                className={`chip ${invKindFilter === k ? 'active' : ''}`}
+                onClick={() => setInvKindFilter(k)}
+              >
+                {HOLDING_KINDS[k]?.emoji} {HOLDING_KINDS[k]?.label} ({count})
+              </button>
+            ))}
+          </div>
+        )}
+
         <div style={{ overflowX: 'auto' }}>
           <table className="table">
             <thead>
@@ -1036,26 +1227,108 @@ function WorkspaceView({
               </tr>
             </thead>
             <tbody>
-              {investments.map((h) => (
-                <tr key={h.id} className="clickable" onClick={() => onEditHolding(h)}>
-                  <td style={{ fontWeight: 600 }}>{h.name}</td>
-                  <td>
-                    {HOLDING_KINDS[h.kind]?.emoji} {HOLDING_KINDS[h.kind]?.label}
-                  </td>
-                  <td className="dim">{h.institution || '—'}</td>
-                  <td className="dim tnum">{h.reference || '—'}</td>
-                  <td className="tnum" style={{ textAlign: 'right' }}>
-                    {formatMoney(h.invested, cur, hidden)}
-                  </td>
-                  <td className="tnum" style={{ textAlign: 'right', fontWeight: 600 }}>
-                    {formatMoney(h.currentValue, cur, hidden)}
-                  </td>
-                  <td className="dim tnum" style={{ textAlign: 'right' }}>
-                    {h.rate ? `${h.rate}%` : '—'}
-                  </td>
-                  <td className="dim">{h.maturityDate || '—'}</td>
-                </tr>
-              ))}
+              {investments.map((h) => {
+                if (!quickEdit) {
+                  return (
+                    <tr key={h.id} className="clickable" onClick={() => onEditHolding(h)}>
+                      <td style={{ fontWeight: 600 }}>{h.name}</td>
+                      <td>
+                        {HOLDING_KINDS[h.kind]?.emoji} {HOLDING_KINDS[h.kind]?.label}
+                      </td>
+                      <td className="dim">{h.institution || '—'}</td>
+                      <td className="dim tnum">{h.reference || '—'}</td>
+                      <td className="tnum" style={{ textAlign: 'right' }}>
+                        {formatMoney(h.invested, cur, hidden)}
+                      </td>
+                      <td className="tnum" style={{ textAlign: 'right', fontWeight: 600 }}>
+                        {formatMoney(h.currentValue, cur, hidden)}
+                      </td>
+                      <td className="dim tnum" style={{ textAlign: 'right' }}>
+                        {h.rate ? `${h.rate}%` : '—'}
+                      </td>
+                      <td className="dim">{h.maturityDate || '—'}</td>
+                    </tr>
+                  );
+                }
+                const row = invDrafts[h.id] || h;
+                const dirty = Boolean(invDrafts[h.id]);
+                const patch = (p: Partial<Holding>) =>
+                  setInvDrafts((prev) => ({ ...prev, [h.id]: { ...(prev[h.id] || h), ...p } }));
+                const cellStyle: React.CSSProperties = { padding: '6px 8px', fontSize: 13, borderRadius: 8 };
+                return (
+                  <tr key={h.id} style={{ background: dirty ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : undefined }}>
+                    <td style={{ minWidth: 170 }}>
+                      <input
+                        className="input"
+                        style={cellStyle}
+                        value={row.name}
+                        onChange={(e) => patch({ name: e.target.value })}
+                      />
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
+                      {HOLDING_KINDS[row.kind]?.emoji} {HOLDING_KINDS[row.kind]?.label}
+                    </td>
+                    <td style={{ minWidth: 120 }}>
+                      <input
+                        className="input"
+                        style={cellStyle}
+                        placeholder="Bank / Broker"
+                        value={row.institution || ''}
+                        onChange={(e) => patch({ institution: e.target.value || null })}
+                      />
+                    </td>
+                    <td style={{ minWidth: 145 }}>
+                      <input
+                        className="input tnum"
+                        style={cellStyle}
+                        placeholder="FD / Folio no."
+                        value={row.reference || ''}
+                        onChange={(e) => patch({ reference: e.target.value || null })}
+                      />
+                    </td>
+                    <td style={{ minWidth: 105 }}>
+                      <input
+                        className="input tnum"
+                        style={{ ...cellStyle, textAlign: 'right' }}
+                        type="number"
+                        step="0.01"
+                        value={row.invested}
+                        onChange={(e) => patch({ invested: parseFloat(e.target.value) || 0 })}
+                      />
+                    </td>
+                    <td style={{ minWidth: 105 }}>
+                      <input
+                        className="input tnum"
+                        style={{ ...cellStyle, textAlign: 'right' }}
+                        type="number"
+                        step="0.01"
+                        value={row.currentValue}
+                        onChange={(e) => patch({ currentValue: parseFloat(e.target.value) || 0 })}
+                      />
+                    </td>
+                    <td style={{ minWidth: 74 }}>
+                      <input
+                        className="input tnum"
+                        style={{ ...cellStyle, textAlign: 'right' }}
+                        type="number"
+                        step="0.01"
+                        placeholder="%"
+                        value={row.rate ?? ''}
+                        onChange={(e) => patch({ rate: e.target.value === '' ? null : parseFloat(e.target.value) })}
+                      />
+                    </td>
+                    <td style={{ minWidth: 132 }}>
+                      <input
+                        className="input tnum"
+                        style={cellStyle}
+                        type="date"
+                        value={row.maturityDate || ''}
+                        onChange={(e) => patch({ maturityDate: e.target.value || null })}
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
               {investments.length === 0 && (
                 <tr>
                   <td colSpan={8} className="dim">

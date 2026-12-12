@@ -20,7 +20,7 @@ export function OverviewPage({
   hidden,
   header,
   onEditTxn,
-  onEditAccount,
+  onOpenAccount,
   onNavigate,
   onFilterCategory,
 }: {
@@ -30,7 +30,7 @@ export function OverviewPage({
   hidden: boolean;
   header: React.ReactNode;
   onEditTxn: (t: Txn) => void;
-  onEditAccount: (a: Account) => void;
+  onOpenAccount: (a: Account) => void;
   onNavigate: (page: 'activity' | 'calendar' | 'insights' | 'wealth') => void;
   onFilterCategory: (category: string) => void;
 }) {
@@ -435,8 +435,8 @@ export function OverviewPage({
                 <div
                   key={a.id}
                   className="overview-acc-tile"
-                  onClick={() => onEditAccount(a)}
-                  title={`Edit ${a.name}`}
+                  onClick={() => onOpenAccount(a)}
+                  title={`Open ${a.name} statement`}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                     <span style={{ fontSize: 17 }}>{icon}</span>

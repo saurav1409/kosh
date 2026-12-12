@@ -138,17 +138,18 @@ export const CHART_COLORS = [
   '#F27474',
 ];
 
+/** Every amount on the site carries two decimals (₹20.00), so figures read uniformly. */
 export function formatMoney(v: number, cur: CurrencySpec, hidden = false): string {
   if (hidden) return `${cur.symbol}••••••`;
   const abs = Math.abs(v);
-  const hasDecimals = Math.abs(abs - Math.round(abs)) >= 0.005;
   const formatted = new Intl.NumberFormat(cur.indianGrouping ? 'en-IN' : 'en-US', {
-    minimumFractionDigits: hasDecimals ? 2 : 0,
-    maximumFractionDigits: hasDecimals ? 2 : 0,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   }).format(abs);
   return `${v < -0.004 ? '−' : ''}${cur.symbol}${formatted}`;
 }
 
+/** Compact amounts (₹1.08Cr, ₹1.80K, ₹512.00), also always with two decimals. */
 export function formatShort(v: number, cur: CurrencySpec, hidden = false): string {
   if (hidden) return `${cur.symbol}•••`;
   const a = Math.abs(v);
@@ -156,13 +157,13 @@ export function formatShort(v: number, cur: CurrencySpec, hidden = false): strin
   if (cur.indianGrouping) {
     if (a >= 1e7) body = `${(a / 1e7).toFixed(2)}Cr`;
     else if (a >= 1e5) body = `${(a / 1e5).toFixed(2)}L`;
-    else if (a >= 1e3) body = `${(a / 1e3).toFixed(1)}K`;
-    else body = `${Math.round(a)}`;
+    else if (a >= 1e3) body = `${(a / 1e3).toFixed(2)}K`;
+    else body = a.toFixed(2);
   } else {
     if (a >= 1e9) body = `${(a / 1e9).toFixed(2)}B`;
     else if (a >= 1e6) body = `${(a / 1e6).toFixed(2)}M`;
-    else if (a >= 1e3) body = `${(a / 1e3).toFixed(1)}K`;
-    else body = `${Math.round(a)}`;
+    else if (a >= 1e3) body = `${(a / 1e3).toFixed(2)}K`;
+    else body = a.toFixed(2);
   }
   return `${v < -0.004 ? '−' : ''}${cur.symbol}${body}`;
 }
