@@ -103,5 +103,19 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_budget_info" />
         </receiver>
+
+        <receiver
+            android:name=".KoshDashboardWidget"
+            android:exported="false"
+            android:label="@string/widget_dashboard_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="app.kosh.WIDGET_TOGGLE_PRIVACY" />
+                <action android:name="app.kosh.WIDGET_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_dashboard_info" />
+        </receiver>
     </application>
 </manifest>

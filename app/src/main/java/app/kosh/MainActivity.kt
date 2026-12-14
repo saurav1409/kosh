@@ -82,13 +82,22 @@ import app.kosh.ui.*
 import java.time.YearMonth
 
 class MainActivity : ComponentActivity() {
-    /** Goes up each time the app is asked to open straight into "add a transaction" (launcher shortcut, widget button). */
+    /** Goes up each time the app is asked to open straight into a specific destination from a shortcut or widget. */
     private val addRequests = mutableIntStateOf(0)
+    private val navRequest = mutableStateOf<Pair<Int, String>?>(null)
+    private var navSeq = 0
+
+    private fun handleShortcutIntent(intent: Intent?) {
+        when (intent?.action) {
+            ACTION_ADD -> addRequests.intValue++
+            ACTION_REVIEW, ACTION_ACTIVITY, ACTION_BUDGETS -> navRequest.value = ++navSeq to intent.action!!
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null && intent?.action == ACTION_ADD) addRequests.intValue++
+        if (savedInstanceState == null) handleShortcutIntent(intent)
         setContent {
             val prefs = remember { getSharedPreferences("kosh", Context.MODE_PRIVATE) }
             var themeMode by remember { mutableStateOf(ThemeMode.from(prefs.getString("theme", null))) }
@@ -130,6 +139,7 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().then(if (locked) Modifier.clearAndSetSemantics {} else Modifier)) {
                     KoshRoot(
                         addRequest = addRequests.intValue,
+                        navRequest = navRequest.value,
                         themeMode = themeMode,
                         onTheme = { m -> themeMode = m; prefs.edit().putString("theme", m.name).apply() },
                         discreet = discreet,
@@ -180,11 +190,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == ACTION_ADD) addRequests.intValue++
+        handleShortcutIntent(intent)
     }
 
     companion object {
         const val ACTION_ADD = "app.kosh.ADD"
+        const val ACTION_REVIEW = "app.kosh.REVIEW"
+        const val ACTION_ACTIVITY = "app.kosh.ACTIVITY"
+        const val ACTION_BUDGETS = "app.kosh.BUDGETS"
     }
 }
 
@@ -220,6 +233,7 @@ private fun LockOverlay(onUnlock: () -> Unit) {
 @Composable
 private fun KoshRoot(
     addRequest: Int,
+    navRequest: Pair<Int, String>?,
     themeMode: ThemeMode,
     onTheme: (ThemeMode) -> Unit,
     discreet: Boolean,
@@ -317,6 +331,22 @@ private fun KoshRoot(
         if (addRequest > 0 && onboarded) {
             overlay = ""
             adding = true
+        }
+    }
+    LaunchedEffect(navRequest) {
+        val action = navRequest?.second ?: return@LaunchedEffect
+        if (!onboarded) return@LaunchedEffect
+        when (action) {
+            MainActivity.ACTION_REVIEW -> overlay = "review"
+            MainActivity.ACTION_ACTIVITY -> {
+                overlay = ""
+                tab = 1
+            }
+            MainActivity.ACTION_BUDGETS -> {
+                overlay = ""
+                insightsSection = 1
+                tab = 2
+            }
         }
     }
 
@@ -653,6 +683,12 @@ private fun KoshRoot(
                 onVaultPassphrase = { showVaultPassSheet = true },
                 vaultCount = vaultItems.size,
                 onVault = { vaultFrom = "settings"; overlay = "vault" },
+                onPinWidget = { widgetClass, label ->
+                    val pinned = KoshWidget.requestPin(context, widgetClass)
+                    if (!pinned) {
+                        vm.notify("Long-press your home screen → Widgets → Kosh to add $label")
+                    }
+                },
                 listState = settingsList,
             )
             "vault" -> VaultScreen(

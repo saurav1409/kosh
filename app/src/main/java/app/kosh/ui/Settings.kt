@@ -1,6 +1,8 @@
 package app.kosh.ui
 
+import android.appwidget.AppWidgetProvider
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,15 +16,27 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.kosh.AutoBackup
+import app.kosh.BudgetWidget
+import app.kosh.KoshDashboardWidget
+import app.kosh.KoshWidget
 import app.kosh.data.AppData
+import app.kosh.data.BudgetStatus
+import app.kosh.data.Forecast
 import app.kosh.data.toLocalDate
 import app.kosh.data.Category
 import app.kosh.data.Repo
 import app.kosh.data.Special
+import app.kosh.data.TxnType
+import app.kosh.data.date
+import java.time.LocalDate
+import java.time.YearMonth
 
 @Composable
 fun SettingsScreen(
@@ -61,6 +75,7 @@ fun SettingsScreen(
     onVaultPassphrase: () -> Unit = {},
     vaultCount: Int = 0,
     onVault: () -> Unit = {},
+    onPinWidget: (Class<out AppWidgetProvider>, String) -> Unit = { _, _ -> },
     listState: LazyListState = rememberLazyListState(),
 ) {
     var confirmWipe by remember { mutableStateOf(false) }
@@ -205,6 +220,38 @@ fun SettingsScreen(
                 }
             }
 
+            item { SectionHeader("Home screen widgets") }
+            item {
+                Panel {
+                    Text("Live widget preview", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Pin a Kosh widget to your Android home screen for instant net worth, spending, budget and recent activity.",
+                        color = K.dim, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 2.dp),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    DashboardWidgetPreview(data)
+                    Spacer(Modifier.height(14.dp))
+                    Divider()
+                    WidgetPinRow(
+                        title = "Kosh dashboard (4×3)",
+                        sub = "Net worth, cash, spend, budget bar, alerts & recent activity",
+                        onAdd = { onPinWidget(KoshDashboardWidget::class.java, "Kosh dashboard") },
+                    )
+                    Divider()
+                    WidgetPinRow(
+                        title = "Net worth & spend (3×2)",
+                        sub = "Compact net worth, spent today & this month with + Add",
+                        onAdd = { onPinWidget(KoshWidget::class.java, "Kosh widget") },
+                    )
+                    Divider()
+                    WidgetPinRow(
+                        title = "Cash & budget (3×2)",
+                        sub = "Available cash & bank balance with monthly budget meter",
+                        onAdd = { onPinWidget(BudgetWidget::class.java, "Kosh budget widget") },
+                    )
+                }
+            }
+
             item { SectionHeader("Organise") }
             item {
                 Panel(padding = 0.dp) {
@@ -288,6 +335,156 @@ private fun StatusLine(title: String, on: Boolean) {
             if (on) "On" else "Off", color = if (on) K.pos else K.dim,
             style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
         )
+    }
+}
+
+@Composable
+private fun WidgetPinRow(title: String, sub: String, onAdd: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            Text(sub, color = K.dim, style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.width(10.dp))
+        OutlinedButton(
+            onClick = onAdd,
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            Text("Add")
+        }
+    }
+}
+
+@Composable
+private fun DashboardWidgetPreview(data: AppData) {
+    val cur = LocalCurrency.current
+    val today = LocalDate.now()
+    val month = YearMonth.from(today)
+    val spentToday = data.txns.sumOf {
+        when {
+            it.date() != today -> 0.0
+            it.type == TxnType.EXPENSE -> it.amount
+            it.type == TxnType.INCOME && it.refundFor != null -> -it.amount
+            else -> 0.0
+        }
+    }.coerceAtLeast(0.0)
+    val spentMonth = data.spent(month)
+    val earnedMonth = data.earned(month)
+    val budget = Forecast.overall(data, today)
+    val recent = data.txns.take(2)
+    val widgetBg = Color(0xFF151A18)
+    val widgetCard = Color(0xFF1D2421)
+    val widgetLine = Color(0xFF2A332E)
+    val widgetText = Color(0xFFEEF3EF)
+    val widgetDim = Color(0xFF9BA8A0)
+    val widgetAccent = Color(0xFFC8F169)
+    val widgetPos = Color(0xFF5FE3A1)
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(widgetBg)
+            .border(1.dp, widgetLine, RoundedCornerShape(20.dp))
+            .padding(14.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("NET WORTH", color = widgetDim, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF222A26))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(cur.code, color = widgetAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.weight(1f))
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(widgetAccent)
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+            ) {
+                Text("+ Add", color = Color(0xFF10140A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+            Text(
+                moneyUi(Math.rint(data.netWorth)),
+                color = widgetText,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                style = MoneyStyle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Column(horizontalAlignment = Alignment.End) {
+                Text("CASH & BANK", color = widgetDim, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                Text(moneyShortUi(data.cashAndBank), color = widgetPos, fontSize = 12.sp, fontWeight = FontWeight.Bold, style = MoneyStyle)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(widgetCard)
+                .border(1.dp, widgetLine, RoundedCornerShape(14.dp))
+                .padding(10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text("SPENT TODAY", color = widgetDim, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                    Text(moneyUi(Math.rint(spentToday)), color = widgetAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("THIS MONTH", color = widgetDim, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                    Text(moneyUi(Math.rint(spentMonth)), color = widgetText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                Column(Modifier.weight(1f)) {
+                    if (budget != null) {
+                        val pct = (budget.spent / budget.budget * 100).toInt()
+                        val col = when (budget.status) {
+                            BudgetStatus.OVER -> Color(0xFFFF8272)
+                            BudgetStatus.LIKELY_OVER, BudgetStatus.WATCH -> Color(0xFFFFC857)
+                            BudgetStatus.ON_TRACK -> widgetPos
+                        }
+                        Text("BUDGET", color = widgetDim, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                        Text(if (LocalPrivate.current) "••%" else "$pct% used", color = col, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    } else {
+                        Text("INCOME", color = widgetDim, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                        Text(moneyUi(Math.rint(earnedMonth)), color = widgetPos, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+        }
+        if (recent.isNotEmpty() && !LocalPrivate.current) {
+            Spacer(Modifier.height(8.dp))
+            Text("RECENT ACTIVITY", color = widgetDim, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp)
+            recent.forEach { t ->
+                Spacer(Modifier.height(4.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(data.emoji(t.category), fontSize = 12.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(t.title(), color = widgetText, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(6.dp))
+                    val amt = money(Math.rint(t.amount), cur)
+                    val (signed, col) = when (t.type) {
+                        TxnType.EXPENSE -> "−$amt" to widgetText
+                        TxnType.INCOME -> "+$amt" to widgetPos
+                        TxnType.TRANSFER -> amt to widgetDim
+                    }
+                    Text(signed, color = col, fontSize = 11.sp, fontWeight = FontWeight.Bold, style = MoneyStyle)
+                }
+            }
+        }
     }
 }
 

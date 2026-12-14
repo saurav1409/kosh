@@ -10,6 +10,16 @@
     <string name="widget_budget_description">Balance and budget status</string>
     <string name="widget_add">+ Add</string>
     <string name="widget_budget_label">Kosh budget</string>
+    <string name="widget_dashboard_label">Kosh dashboard</string>
+    <string name="widget_dashboard_description">Net worth, cash, spending, budget, alerts and recent activity</string>
+    <string name="widget_budget_short">BUDGET</string>
+    <string name="widget_income_short">INCOME</string>
+    <string name="widget_recent">RECENT ACTIVITY</string>
+    <string name="widget_see_all">All ›</string>
+    <string name="widget_review_cta">Review ›</string>
+    <string name="widget_toggle_privacy">Hide or show widget amounts</string>
+    <string name="widget_refresh">Refresh widget</string>
+    <string name="widget_empty_recent">Tap + Add to log your first transaction</string>
     <string name="shortcut_add">Add</string>
     <string name="shortcut_add_long">Add a transaction</string>
 </resources>
