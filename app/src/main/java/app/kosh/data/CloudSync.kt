@@ -420,6 +420,51 @@ class CloudSync(
         return null
     }
 
+    /**
+     * Rotates the vault passphrase: verifies [currentPassphrase] against this phone's key, pulls any
+     * latest cloud items first, generates a fresh salt/key for [newPassphrase], and re-seals the cloud vault.
+     * Returns an error message, or null on success.
+     */
+    suspend fun changeVaultPassphrase(currentPassphrase: String, newPassphrase: String): String? {
+        if (newPassphrase.length < VaultCrypto.MIN_PASSPHRASE) {
+            return "New passphrase must be at least ${VaultCrypto.MIN_PASSPHRASE} characters"
+        }
+        if (currentPassphrase == newPassphrase) {
+            return "Choose a different passphrase than your current one"
+        }
+        val cur = vaultKeys.get() ?: return "No vault passphrase is set on this phone yet"
+        val checkKey = VaultCrypto.deriveKey(currentPassphrase, cur.salt, cur.iterations)
+        if (!java.security.MessageDigest.isEqual(checkKey, cur.key)) {
+            return "Current passphrase is not right"
+        }
+        val newSalt = VaultCrypto.newSalt()
+        val newKey = VaultCrypto.deriveKey(newPassphrase, newSalt, VaultCrypto.ITERATIONS)
+        val uid = _status.value.uid
+        if (uid != null) {
+            runCatching {
+                lock.withLock {
+                    // Merge latest cloud vault items with the old key before re-sealing
+                    syncVault(uid)
+                    vaultKeys.set(newKey, newSalt, VaultCrypto.ITERATIONS)
+                    val items = app.vaultStore.itemsNow()
+                    vaultRef(uid).set(
+                        mapOf(
+                            "version" to 2,
+                            "updatedAt" to System.currentTimeMillis(),
+                            "updatedBy" to deviceId,
+                            "payload" to VaultCrypto.seal(VaultCodec.write(items), newKey, newSalt, VaultCrypto.ITERATIONS),
+                        )
+                    ).await()
+                    bases.setVault(items.associate { it.id to SyncMerge.vaultHash(it) })
+                    _status.value = _status.value.copy(vault = VaultSync.ON)
+                }
+            }.onFailure { return it.message ?: "Couldn't update cloud vault" }
+        } else {
+            vaultKeys.set(newKey, newSalt, VaultCrypto.ITERATIONS)
+        }
+        return null
+    }
+
     /** The vault sealed with this phone's vault key, for backups; null when no passphrase is set. */
     fun sealedVault(items: List<VaultItem>): String? {
         val k = vaultKeys.get() ?: return null

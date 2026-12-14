@@ -191,4 +191,24 @@ class DedupTest {
         val fiveDaysLater = noon + 5 * 24 * 60 * min
         assertEquals(Dedup.Result.New, check(alert(), fiveDaysLater, Source.SMS, sms, listOf(recTxn)))
     }
+
+    @Test fun discardedAlertIsNeverRecaptured() {
+        val notifText = "HDFC Bank. Rs.349.00 debited from A/c XX4821 at Swiggy"
+        val discardedSms = app.kosh.data.MissedAlert(
+            id = 1, sender = "discarded:432198765432", body = sms, timestamp = noon, source = Source.SMS, dismissed = true,
+        )
+        val discardedNotif = app.kosh.data.MissedAlert(
+            id = 2, sender = "discarded", body = notifText, timestamp = noon, source = Source.NOTIFICATION, dismissed = true,
+        )
+        val list = listOf(discardedSms, discardedNotif)
+
+        // Exact SMS re-scan (same timestamp) is blocked
+        assertTrue(Dedup.matchesDiscarded(sms, noon, "432198765432", list))
+        // Delayed email/notification carrying the same refNo is blocked
+        assertTrue(Dedup.matchesDiscarded("HDFC InstaAlerts: Rs.349 debited ref 432198765432", noon + 180 * min, "432198765432", list))
+        // Re-posted notification with a fresh timestamp is blocked
+        assertTrue(Dedup.matchesDiscarded(notifText, noon + 5 * 24 * 60 * min, null, list))
+        // Unrelated transaction is NOT blocked
+        assertFalse(Dedup.matchesDiscarded("Rs.500 debited from A/c XX4821 at Uber", noon + 10 * min, "999988887777", list))
+    }
 }

@@ -30,6 +30,10 @@ class Repo(internal val db: KoshDb, val proofDir: File? = null) {
      * Returns true if a transaction was added.
      */
     suspend fun ingest(p: ParsedAlert, ts: Long, source: Source, raw: String): Boolean = ingestLock.withLock { db.withTransaction {
+        // Never re-import an SMS or notification the user already discarded from Review.
+        val discarded = dao.missedAll().filter { it.dismissed }
+        if (Dedup.matchesDiscarded(raw, ts, p.refNo, discarded)) return@withTransaction false
+
         val known = p.last4?.let { findAccount(it) } ?: findByIssuer(p)
         val span = 36 * 3_600_000L
         val around = dao.between(ts - span, ts + span)
@@ -380,15 +384,39 @@ class Repo(internal val db: KoshDb, val proofDir: File? = null) {
         }
     }
 
-    /** Deletes a transaction along with its proof picture. */
+    /** Records a discarded auto-captured alert as dismissed so SMS catch-up scans and re-posted notifications never bring it back. */
+    private suspend fun recordDiscarded(t: Txn) {
+        val tag = t.refNo?.let { "discarded:$it" } ?: "discarded"
+        val texts = listOfNotNull(t.rawText?.takeIf { it.isNotBlank() }, t.altText?.takeIf { it.isNotBlank() }).distinct()
+        for (body in texts) {
+            if (dao.countMissed(body, t.timestamp) == 0) {
+                dao.put(MissedAlert(sender = tag, body = body, timestamp = t.timestamp, source = t.source, dismissed = true))
+            }
+        }
+        if (texts.isNotEmpty()) dao.trimMissed()
+    }
+
+    /** Removes the discarded tombstone when the user taps Undo right after discarding a captured alert. */
+    suspend fun unrecordDiscarded(t: Txn) {
+        val texts = listOfNotNull(t.rawText?.takeIf { it.isNotBlank() }, t.altText?.takeIf { it.isNotBlank() }).toSet()
+        if (texts.isEmpty()) return
+        val tag = t.refNo?.let { "discarded:$it" } ?: "discarded"
+        dao.missedAll()
+            .filter { it.dismissed && it.sender == tag && it.timestamp == t.timestamp && it.body in texts }
+            .forEach { dao.delete(it) }
+    }
+
+    /** Deletes a transaction along with its proof picture, remembering any captured alert as discarded. */
     suspend fun deleteTxn(t: Txn) {
         dao.delete(t)
+        recordDiscarded(t)
         t.photo?.let { deletePhoto(it) }
     }
 
     /** Deletes a transaction row while keeping its proof photo intact until any Undo window closes. */
     suspend fun removeTxnKeepPhoto(t: Txn) {
         dao.delete(t)
+        recordDiscarded(t)
     }
 
     /** Removes a proof photo file if no transaction references it anymore. */

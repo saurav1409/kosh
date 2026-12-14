@@ -358,7 +358,7 @@ private fun KoshRoot(
         vm.notify(
             text = "$verb ${t.title()}",
             action = "Undo",
-            onAction = { vm.run { dao.put(t) } },
+            onAction = { vm.run { unrecordDiscarded(t); dao.put(t) } },
             onDismiss = { t.photo?.let { p -> vm.run { cleanupUnusedPhoto(p) } } },
         )
     }
@@ -874,6 +874,7 @@ private fun KoshRoot(
             alreadySet = vm.vaultPassphraseSet,
             existing = cloudStatus.vault == app.kosh.data.VaultSync.NEEDS_PASSPHRASE,
             onSet = vm::setVaultPassphrase,
+            onChange = vm::changeVaultPassphrase,
             onDismiss = { showVaultPassSheet = false },
         )
     }

@@ -69,6 +69,7 @@ interface KoshDao {
     @Delete suspend fun delete(a: Account)
     @Delete suspend fun delete(c: Category)
     @Delete suspend fun delete(r: MerchantRule)
+    @Delete suspend fun delete(m: MissedAlert)
 
     @Query("UPDATE txns SET accountId = NULL WHERE accountId = :id") suspend fun detachFrom(id: Long)
     @Query("UPDATE txns SET toAccountId = NULL WHERE toAccountId = :id") suspend fun detachTo(id: Long)

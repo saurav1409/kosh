@@ -335,6 +335,14 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         kotlinx.coroutines.withContext(Dispatchers.IO) { koshApp.cloudSync.setVaultPassphrase(passphrase) }
             .also { vaultPassphraseSet = koshApp.cloudSync.vaultKeys.isSet }
 
+    suspend fun changeVaultPassphrase(currentPassphrase: String, newPassphrase: String): String? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            koshApp.cloudSync.changeVaultPassphrase(currentPassphrase, newPassphrase)
+        }.also { err ->
+            vaultPassphraseSet = koshApp.cloudSync.vaultKeys.isSet
+            if (err == null) notify("Vault passphrase updated & re-sealed")
+        }
+
     var vaultPassphraseSet by mutableStateOf(koshApp.cloudSync.vaultKeys.isSet)
         private set
 

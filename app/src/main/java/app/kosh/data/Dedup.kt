@@ -40,6 +40,22 @@ object Dedup {
         return minLen >= 25 && (a.contains(b) || b.contains(a))
     }
 
+    /**
+     * True when an incoming alert matches a captured transaction (or unread alert) that the user
+     * already discarded/dismissed, so SMS catch-up scans and re-posted notifications never bring it back.
+     */
+    fun matchesDiscarded(raw: String, ts: Long, refNo: String?, discarded: List<MissedAlert>): Boolean {
+        if (discarded.isEmpty()) return false
+        val text = norm(raw)
+        val refTag = refNo?.let { "discarded:$it" }
+        return discarded.any { m ->
+            if (!m.dismissed) return@any false
+            if (refTag != null && m.sender == refTag) return@any true
+            sameOrWrapped(norm(m.body), text) &&
+                (m.timestamp == ts || m.source == Source.NOTIFICATION || abs(m.timestamp - ts) <= 24 * 60 * MINUTE)
+        }
+    }
+
     /** Heuristic for bank e-mail alert notifications (e.g. HDFC InstaAlerts), which can lag behind SMS/message alerts by hours. */
     private fun looksLikeEmailAlert(s: String?): Boolean {
         val t = norm(s) ?: return false

@@ -521,18 +521,29 @@ fun VaultPassphraseSheet(
     /** The cloud already has a vault sealed on another device: the same passphrase must be entered. */
     existing: Boolean,
     onSet: suspend (String) -> String?,
+    onChange: (suspend (String, String) -> String?)? = null,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    var changing by remember { mutableStateOf(false) }
+    var currentPass by remember { mutableStateOf("") }
     var pass by remember { mutableStateOf("") }
     var again by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val hide = androidx.compose.ui.text.input.PasswordVisualTransformation()
-    Sheet(if (existing) "Unlock your synced vault" else "Vault passphrase", onDismiss) {
+    Sheet(
+        when {
+            existing -> "Unlock your synced vault"
+            changing -> "Change vault passphrase"
+            else -> "Vault passphrase"
+        },
+        onDismiss,
+    ) {
         Text(
             when {
                 existing -> "Your vault was locked with a passphrase on another device. Enter the same passphrase to sync it here."
+                changing -> "Enter your current passphrase and a new one. Your cloud vault will be re-sealed with a fresh key, and any open web tabs will ask for the new passphrase."
                 alreadySet -> "A vault passphrase is already set on this phone, and your vault is synced and backed up locked with it."
                 else -> "Your vault is locked with this passphrase before it is synced or saved in a backup, so nobody else can read it — not even the cloud service. " +
                     "Use the same passphrase on your other devices and on the web. It can't be recovered if you forget it."
@@ -564,7 +575,48 @@ fun VaultPassphraseSheet(
                 },
             )
             if (!existing && again.isNotEmpty() && pass != again) Text("The two don't match", color = K.neg, style = MaterialTheme.typography.bodySmall)
+        } else if (changing && onChange != null) {
+            OutlinedTextField(
+                value = currentPass, onValueChange = { currentPass = it; error = null }, singleLine = true,
+                label = { Text("Current passphrase") }, visualTransformation = hide,
+                shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = pass, onValueChange = { pass = it; error = null }, singleLine = true,
+                label = { Text("New passphrase (8+ characters)") }, visualTransformation = hide,
+                shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = again, onValueChange = { again = it; error = null }, singleLine = true,
+                label = { Text("Type new passphrase again") }, visualTransformation = hide,
+                shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth(),
+            )
+            error?.let { Text(it, color = K.neg, style = MaterialTheme.typography.bodySmall) }
+            if (again.isNotEmpty() && pass != again) Text("The two new passphrases don't match", color = K.neg, style = MaterialTheme.typography.bodySmall)
+            PrimaryButton(
+                if (busy) "Re-sealing vault…" else "Update passphrase",
+                enabled = !busy && currentPass.isNotEmpty() && pass.length >= 8 && pass == again,
+                onClick = {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        val err = onChange(currentPass, pass)
+                        busy = false
+                        if (err != null) error = err else onDismiss()
+                    }
+                },
+            )
         } else {
+            if (onChange != null) {
+                OutlinedButton(
+                    onClick = { changing = true },
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, K.line),
+                ) {
+                    Text("Change passphrase", color = K.text, fontWeight = FontWeight.SemiBold)
+                }
+            }
             PrimaryButton("Done", onClick = onDismiss)
         }
     }
