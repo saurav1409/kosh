@@ -20,8 +20,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  applyVaultDedup,
   createVaultId,
   displaySubtitle,
+  findVaultDuplicateGroups,
   formatCardNumber,
   generateStrongPassword,
   maskSecret,
@@ -67,7 +69,11 @@ export function VaultPage({
     items: VaultItem[];
     warnings: string[];
   } | null>(null);
+  const [dedupSelected, setDedupSelected] = useState<Set<string> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const dupGroups = useMemo(() => findVaultDuplicateGroups(items), [items]);
+  const dupCount = useMemo(() => dupGroups.reduce((s, g) => s + g.removeCount, 0), [dupGroups]);
 
   // Immediately re-mask all secrets whenever global privacy mode turns on or item changes.
   useEffect(() => {
@@ -226,6 +232,24 @@ export function VaultPage({
     await onSaveAll(merged, `${msg} & synced`);
   };
 
+  const openDedupModal = () => {
+    if (dupGroups.length === 0) {
+      onToast('No duplicate items found');
+      return;
+    }
+    setDedupSelected(new Set(dupGroups.map((g) => g.key)));
+  };
+
+  const confirmDedup = async () => {
+    if (!dedupSelected) return;
+    const chosen = dupGroups.filter((g) => dedupSelected.has(g.key));
+    const removed = chosen.reduce((s, g) => s + g.removeCount, 0);
+    setDedupSelected(null);
+    if (removed === 0) return;
+    const next = applyVaultDedup(items, chosen);
+    await onSaveAll(next, `Removed ${removed} duplicate ${removed === 1 ? 'item' : 'items'} & synced`);
+  };
+
   const defaultNewType: VaultItemType =
     filter !== 'ALL' && filter !== 'FAV' ? filter : 'LOGIN';
 
@@ -250,6 +274,14 @@ export function VaultPage({
             style={{ display: 'none' }}
             onChange={handleImportFile}
           />
+          <button
+            className="btn btn-ghost"
+            onClick={openDedupModal}
+            style={dupCount > 0 ? { color: '#f5b971', borderColor: 'rgba(245, 185, 113, 0.45)' } : undefined}
+            title="Find and merge duplicate vault entries"
+          >
+            <Sparkles size={15} /> {dupCount > 0 ? `Remove duplicates (${dupCount})` : 'Remove duplicates'}
+          </button>
           <button
             className="btn btn-ghost"
             onClick={() => fileInputRef.current?.click()}
@@ -507,6 +539,107 @@ export function VaultPage({
                 Import {importPreview.items.length} {importPreview.items.length === 1 ? 'item' : 'items'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Remove Duplicates Modal */}
+      {dedupSelected && (
+        <div className="modal-backdrop" onClick={() => setDedupSelected(null)}>
+          <div className="modal" style={{ maxWidth: 600 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 19 }}>Remove duplicates</h2>
+                <div className="dim" style={{ fontSize: 12, marginTop: 2 }}>
+                  Grouped by website + username, account/card number, or title. Missing fields, tags, and notes merge into the newest copy.
+                </div>
+              </div>
+              <button type="button" className="btn btn-ghost" style={{ padding: 8 }} onClick={() => setDedupSelected(null)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            {dupGroups.length > 1 && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+                <span className="dim">
+                  {dupGroups.filter((g) => dedupSelected.has(g.key)).length} of {dupGroups.length} groups selected
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={() =>
+                    setDedupSelected(
+                      dedupSelected.size === dupGroups.length ? new Set() : new Set(dupGroups.map((g) => g.key)),
+                    )
+                  }
+                >
+                  {dedupSelected.size === dupGroups.length ? 'Deselect all' : 'Select all'}
+                </button>
+              </div>
+            )}
+
+            <div className="vault-fields-box thin-scroll" style={{ maxHeight: 340, overflowY: 'auto' }}>
+              {dupGroups.map((group, idx) => {
+                const checked = dedupSelected.has(group.key);
+                return (
+                  <React.Fragment key={group.key}>
+                    {idx > 0 && <div className="divider" />}
+                    <label
+                      className="vault-field-row"
+                      style={{ padding: '12px 14px', cursor: 'pointer', alignItems: 'center' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const next = new Set(dedupSelected);
+                          if (e.target.checked) next.add(group.key);
+                          else next.delete(group.key);
+                          setDedupSelected(next);
+                        }}
+                      />
+                      <span style={{ fontSize: 18 }}>{VAULT_TYPES[group.merged.type].emoji}</span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: 14 }}>{group.merged.title}</div>
+                        <div className="dim" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {group.items.length} copies → 1 · {displaySubtitle(group.merged)}
+                        </div>
+                        {group.hasPasswordConflict && (
+                          <div style={{ fontSize: 11, color: '#f5b971', marginTop: 2, fontWeight: 500 }}>
+                            Different passwords/PINs — keeps newest
+                          </div>
+                        )}
+                      </div>
+                      <span className="cat-builtin-pill">{VAULT_TYPES[group.merged.type].singular}</span>
+                    </label>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+
+            {(() => {
+              const removeTotal = dupGroups
+                .filter((g) => dedupSelected.has(g.key))
+                .reduce((s, g) => s + g.removeCount, 0);
+              return (
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="btn btn-ghost" onClick={() => setDedupSelected(null)}>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={removeTotal === 0}
+                    onClick={confirmDedup}
+                  >
+                    {removeTotal > 0
+                      ? `Merge & remove ${removeTotal} ${removeTotal === 1 ? 'duplicate' : 'duplicates'}`
+                      : 'Select at least one group'}
+                  </button>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

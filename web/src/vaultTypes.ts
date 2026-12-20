@@ -332,3 +332,178 @@ export function passwordStrength(pw: string): { label: string; score: number; to
   if (pts <= 4) return { label: 'Fair', score: 0.65, tone: 'warn' };
   return { label: 'Strong', score: 1, tone: 'pos' };
 }
+
+export interface VaultDuplicateGroup {
+  key: string;
+  items: VaultItem[];
+  merged: VaultItem;
+  hasPasswordConflict: boolean;
+  removeCount: number;
+}
+
+const SECRET_CONFLICT_KEYS = [
+  'password',
+  'netbankingPassword',
+  'transactionPassword',
+  'upiPin',
+  'atmPin',
+  'pin',
+  'cvv',
+];
+
+function normText(s?: string): string {
+  return (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function hostOf(url?: string): string {
+  const raw = (url || '').trim().toLowerCase();
+  if (!raw) return '';
+  const noScheme = raw.replace(/^https?:\/\//, '').replace(/^www\./, '');
+  return noScheme.split(/[/?#]/)[0].trim();
+}
+
+export function vaultDedupKey(item: VaultItem): string {
+  const titleNorm = normText(item.title);
+  const f = item.fields || {};
+  switch (item.type) {
+    case 'LOGIN': {
+      const user = normText(f.username);
+      const host = hostOf(f.url);
+      if (host && user) return `LOGIN:h:${host}|${user}`;
+      if (user) return `LOGIN:t:${titleNorm}|${user}`;
+      return `LOGIN:t:${titleNorm}`;
+    }
+    case 'BANK': {
+      const digits = (f.accountNumber || '').replace(/\D/g, '');
+      if (digits.length >= 4) return `BANK:n:${digits}`;
+      return `BANK:t:${titleNorm}|${normText(f.bankName)}`;
+    }
+    case 'CARD': {
+      const digits = (f.cardNumber || '').replace(/\D/g, '');
+      if (digits.length >= 4) return `CARD:n:${digits}`;
+      return `CARD:t:${titleNorm}|${normText(f.bankName)}`;
+    }
+    case 'IDENTITY': {
+      const idNorm = (f.idNumber || '').replace(/\s+/g, '').toLowerCase();
+      if (idNorm) return `IDENTITY:n:${idNorm}`;
+      return `IDENTITY:t:${titleNorm}|${normText(f.docType)}`;
+    }
+    case 'NOTE':
+      return `NOTE:t:${titleNorm}`;
+  }
+}
+
+function itemRichness(item: VaultItem): number {
+  const fieldCount = Object.values(item.fields || {}).filter((v) => v && v.trim().length > 0).length;
+  return fieldCount + (item.customFields?.length || 0) + (item.notes?.trim() ? 1 : 0) + (item.tags?.length || 0);
+}
+
+export function findVaultDuplicateGroups(items: VaultItem[]): VaultDuplicateGroup[] {
+  const buckets = new Map<string, VaultItem[]>();
+  for (const item of items) {
+    const key = vaultDedupKey(item);
+    const list = buckets.get(key);
+    if (list) list.push(item);
+    else buckets.set(key, [item]);
+  }
+
+  const groups: VaultDuplicateGroup[] = [];
+  for (const [key, list] of buckets.entries()) {
+    if (list.length <= 1) continue;
+    const ordered = [...list].sort((a, b) => {
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+      return itemRichness(b) - itemRichness(a);
+    });
+    const keeper = ordered[0];
+
+    const mergedFields: Record<string, string> = {};
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      for (const [k, v] of Object.entries(ordered[i].fields || {})) {
+        if (v && v.trim().length > 0) mergedFields[k] = v;
+      }
+    }
+
+    const seenCustom = new Set<string>();
+    const mergedCustom: VaultCustomField[] = [];
+    for (const item of ordered) {
+      for (const cf of item.customFields || []) {
+        const sig = `${cf.label.trim().toLowerCase()}|${cf.value.trim()}`;
+        if (!seenCustom.has(sig)) {
+          seenCustom.add(sig);
+          mergedCustom.push(cf);
+        }
+      }
+    }
+
+    const seenTags = new Set<string>();
+    const mergedTags: string[] = [];
+    for (const item of ordered) {
+      for (const raw of item.tags || []) {
+        const t = raw.trim();
+        if (t && !seenTags.has(t)) {
+          seenTags.add(t);
+          mergedTags.push(t);
+        }
+      }
+    }
+
+    const noteParts: string[] = [];
+    for (const item of ordered) {
+      const n = (item.notes || '').trim();
+      if (n && !noteParts.some((p) => p.toLowerCase().includes(n.toLowerCase()))) {
+        noteParts.push(n);
+      }
+    }
+
+    const hasPasswordConflict = SECRET_CONFLICT_KEYS.some((k) => {
+      const vals = new Set(
+        ordered.map((it) => (it.fields?.[k] || '').trim()).filter((v) => v.length > 0),
+      );
+      return vals.size > 1;
+    });
+
+    const subtitle = ordered.map((it) => (it.subtitle || '').trim()).find(Boolean) || '';
+    const createdAt = Math.min(...ordered.map((it) => it.createdAt || Date.now()));
+    const updatedAt = Math.max(Date.now(), ...ordered.map((it) => it.updatedAt || 0));
+
+    const merged: VaultItem = {
+      ...keeper,
+      subtitle,
+      favorite: ordered.some((it) => it.favorite),
+      tags: mergedTags,
+      fields: mergedFields,
+      customFields: mergedCustom,
+      notes: noteParts.join('\n---\n'),
+      createdAt,
+      updatedAt,
+    };
+
+    groups.push({
+      key,
+      items: ordered,
+      merged,
+      hasPasswordConflict,
+      removeCount: ordered.length - 1,
+    });
+  }
+
+  return groups.sort((a, b) => b.removeCount - a.removeCount);
+}
+
+export function applyVaultDedup(items: VaultItem[], groupsToMerge: VaultDuplicateGroup[]): VaultItem[] {
+  if (groupsToMerge.length === 0) return items;
+  const removeIds = new Set<string>();
+  const replacements = new Map<string, VaultItem>();
+  for (const g of groupsToMerge) {
+    replacements.set(g.merged.id, g.merged);
+    for (const it of g.items) {
+      if (it.id !== g.merged.id) removeIds.add(it.id);
+    }
+  }
+  const out: VaultItem[] = [];
+  for (const it of items) {
+    if (removeIds.has(it.id)) continue;
+    out.push(replacements.get(it.id) || it);
+  }
+  return out;
+}

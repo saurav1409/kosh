@@ -698,6 +698,7 @@ private fun KoshRoot(
                 onSave = vm::saveVaultItem,
                 onDelete = vm::deleteVaultItem,
                 onToggleFavorite = vm::toggleVaultFavorite,
+                onReplaceAll = vm::replaceVaultItems,
                 onExportExcel = { pickExportVaultExcel.launch("kosh-vault.xlsx") },
                 onExportJson = { pickExportVault.launch("kosh-vault.json") },
                 onImport = {

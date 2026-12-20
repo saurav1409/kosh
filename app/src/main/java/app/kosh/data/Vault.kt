@@ -511,3 +511,127 @@ class VaultStore(context: Context) {
         writeToDisk(emptyList())
     }
 }
+
+/**
+ * Finds and safely merges duplicate [VaultItem] entries without losing fields, tags, custom fields,
+ * favorites, or notes. Flags groups whose copies contain conflicting passwords/PINs so the user can review them.
+ */
+object VaultDedup {
+    private val SECRET_CONFLICT_KEYS = setOf(
+        "password", "netbankingPassword", "transactionPassword", "upiPin", "atmPin", "pin", "cvv",
+    )
+
+    data class DuplicateGroup(
+        val key: String,
+        val items: List<VaultItem>,
+        val merged: VaultItem,
+        val hasPasswordConflict: Boolean,
+    ) {
+        val removeCount: Int get() = (items.size - 1).coerceAtLeast(0)
+    }
+
+    private fun norm(s: String?): String =
+        s.orEmpty().trim().lowercase().replace(Regex("\\s+"), " ")
+
+    private fun hostOf(url: String?): String {
+        val raw = url.orEmpty().trim().lowercase()
+        if (raw.isEmpty()) return ""
+        val noScheme = raw.removePrefix("https://").removePrefix("http://").removePrefix("www.")
+        return noScheme.substringBefore('/').substringBefore('?').substringBefore('#').trim()
+    }
+
+    fun dedupKey(item: VaultItem): String {
+        val titleNorm = norm(item.title)
+        return when (item.type) {
+            VaultItemType.LOGIN -> {
+                val user = norm(item.fields["username"])
+                val host = hostOf(item.fields["url"])
+                when {
+                    host.isNotEmpty() && user.isNotEmpty() -> "LOGIN:h:$host|$user"
+                    user.isNotEmpty() -> "LOGIN:t:$titleNorm|$user"
+                    else -> "LOGIN:t:$titleNorm"
+                }
+            }
+            VaultItemType.BANK -> {
+                val digits = item.fields["accountNumber"].orEmpty().filter { it.isDigit() }
+                if (digits.length >= 4) "BANK:n:$digits"
+                else "BANK:t:$titleNorm|${norm(item.fields["bankName"])}"
+            }
+            VaultItemType.CARD -> {
+                val digits = item.fields["cardNumber"].orEmpty().filter { it.isDigit() }
+                if (digits.length >= 4) "CARD:n:$digits"
+                else "CARD:t:$titleNorm|${norm(item.fields["bankName"])}"
+            }
+            VaultItemType.IDENTITY -> {
+                val idNorm = item.fields["idNumber"].orEmpty().replace(Regex("\\s+"), "").lowercase()
+                if (idNorm.isNotEmpty()) "IDENTITY:n:$idNorm"
+                else "IDENTITY:t:$titleNorm|${norm(item.fields["docType"])}"
+            }
+            VaultItemType.NOTE -> "NOTE:t:$titleNorm"
+        }
+    }
+
+    private fun richness(item: VaultItem): Int =
+        item.fields.values.count { it.isNotBlank() } +
+            item.customFields.size +
+            (if (item.notes.isNotBlank()) 1 else 0) +
+            item.tags.size
+
+    fun findGroups(items: List<VaultItem>): List<DuplicateGroup> {
+        return items.groupBy(::dedupKey)
+            .filterValues { it.size > 1 }
+            .map { (key, group) ->
+                val ordered = group.sortedWith(
+                    compareByDescending<VaultItem> { it.updatedAt }
+                        .thenByDescending { richness(it) }
+                )
+                val keeper = ordered.first()
+                val mergedFields = LinkedHashMap<String, String>()
+                // Fill from older copies first, then let the newest keeper win on non-blank keys
+                ordered.asReversed().forEach { item ->
+                    item.fields.forEach { (k, v) -> if (v.isNotBlank()) mergedFields[k] = v }
+                }
+                val mergedCustom = ordered.flatMap { it.customFields }.distinctBy {
+                    it.label.trim().lowercase() to it.value.trim()
+                }
+                val mergedTags = ordered.flatMap { it.tags }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                val noteParts = mutableListOf<String>()
+                ordered.forEach { item ->
+                    val n = item.notes.trim()
+                    if (n.isNotEmpty() && noteParts.none { it.contains(n, ignoreCase = true) }) {
+                        noteParts += n
+                    }
+                }
+                val conflict = SECRET_CONFLICT_KEYS.any { k ->
+                    ordered.mapNotNull { it.fields[k]?.trim()?.takeIf { v -> v.isNotEmpty() } }.distinct().size > 1
+                }
+                val merged = keeper.copy(
+                    subtitle = ordered.firstNotNullOfOrNull { it.subtitle.trim().takeIf { s -> s.isNotEmpty() } }.orEmpty(),
+                    favorite = ordered.any { it.favorite },
+                    tags = mergedTags,
+                    fields = mergedFields,
+                    customFields = mergedCustom,
+                    notes = noteParts.joinToString("\n---\n"),
+                    createdAt = ordered.minOf { it.createdAt },
+                    updatedAt = maxOf(System.currentTimeMillis(), ordered.maxOf { it.updatedAt }),
+                )
+                DuplicateGroup(key, ordered, merged, conflict)
+            }
+            .sortedByDescending { it.removeCount }
+    }
+
+    fun applyRemoval(all: List<VaultItem>, groupsToMerge: List<DuplicateGroup>): List<VaultItem> {
+        if (groupsToMerge.isEmpty()) return all
+        val removeIds = HashSet<String>()
+        val replacements = HashMap<String, VaultItem>()
+        for (g in groupsToMerge) {
+            replacements[g.merged.id] = g.merged
+            for (item in g.items) {
+                if (item.id != g.merged.id) removeIds += item.id
+            }
+        }
+        return all.mapNotNull { item ->
+            if (item.id in removeIds) null else replacements[item.id] ?: item
+        }
+    }
+}

@@ -63,6 +63,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import app.kosh.AppLock
 import app.kosh.data.VaultCodec
 import app.kosh.data.VaultCustomField
+import app.kosh.data.VaultDedup
 import app.kosh.data.VaultFieldSpec
 import app.kosh.data.VaultItem
 import app.kosh.data.VaultItemType
@@ -77,6 +78,7 @@ fun VaultScreen(
     onSave: (VaultItem) -> Unit,
     onDelete: (VaultItem) -> Unit,
     onToggleFavorite: (String) -> Unit,
+    onReplaceAll: (List<VaultItem>, String) -> Unit = { _, _ -> },
     onExportExcel: () -> Unit,
     onExportJson: () -> Unit,
     onImport: () -> Unit,
@@ -139,7 +141,10 @@ fun VaultScreen(
     var editingItem by remember { mutableStateOf<VaultItem?>(null) }
     var addingType by remember { mutableStateOf<VaultItemType?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
+    var showDedup by remember { mutableStateOf(false) }
 
+    val dupGroups = remember(items) { VaultDedup.findGroups(items) }
+    val dupCount = remember(dupGroups) { dupGroups.sumOf { it.removeCount } }
     val viewingItem = remember(items, viewingId) { items.firstOrNull { it.id == viewingId } }
 
     fun copyValue(label: String, value: String, secret: Boolean) {
@@ -231,6 +236,19 @@ fun VaultScreen(
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                             DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (dupCount > 0) "Remove duplicates ($dupCount)"
+                                        else "Remove duplicates"
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    if (dupGroups.isEmpty()) onNotify("No duplicate items found")
+                                    else showDedup = true
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Import Excel / CSV / JSON") },
                                 onClick = { menuOpen = false; onImport() },
                             )
@@ -290,6 +308,34 @@ fun VaultScreen(
                                     color = K.dim,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (dupCount > 0) {
+                    item {
+                        Panel(
+                            onClick = { showDedup = true },
+                            color = K.warn.copy(alpha = if (K.isDark) 0.14f else 0.10f),
+                            padding = 12.dp,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.AutoFixHigh, null, tint = K.warn, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "$dupCount duplicate ${if (dupCount == 1) "entry" else "entries"} found",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        "Tap to preview & merge safely without losing fields",
+                                        color = K.dim,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                Text("Clean", color = K.warn, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -435,6 +481,117 @@ fun VaultScreen(
                     onDelete(existing)
                 }
             },
+        )
+    }
+
+    if (showDedup) {
+        VaultDedupSheet(
+            groups = dupGroups,
+            onDismiss = { showDedup = false },
+            onConfirm = { chosen ->
+                val removed = chosen.sumOf { it.removeCount }
+                val next = VaultDedup.applyRemoval(items, chosen)
+                showDedup = false
+                if (removed > 0) {
+                    onReplaceAll(next, "Removed $removed duplicate ${if (removed == 1) "item" else "items"}")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun VaultDedupSheet(
+    groups: List<VaultDedup.DuplicateGroup>,
+    onDismiss: () -> Unit,
+    onConfirm: (List<VaultDedup.DuplicateGroup>) -> Unit,
+) {
+    var selected by remember(groups) { mutableStateOf(groups.map { it.key }.toSet()) }
+    val chosenGroups = groups.filter { it.key in selected }
+    val removeTotal = chosenGroups.sumOf { it.removeCount }
+
+    Sheet("Remove duplicates", onDismiss) {
+        Text(
+            "Grouped by website + username, account/card number, or title. Missing fields, tags, custom fields, and notes are merged into the newest copy.",
+            style = MaterialTheme.typography.bodySmall,
+            color = K.dim,
+        )
+        if (groups.size > 1) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "${chosenGroups.size} of ${groups.size} groups selected",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = K.dim,
+                )
+                TextButton(
+                    onClick = {
+                        selected = if (selected.size == groups.size) emptySet()
+                        else groups.map { it.key }.toSet()
+                    },
+                ) {
+                    Text(if (selected.size == groups.size) "Deselect all" else "Select all")
+                }
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            groups.forEach { group ->
+                val isChecked = group.key in selected
+                Panel(
+                    onClick = {
+                        selected = if (isChecked) selected - group.key else selected + group.key
+                    },
+                    color = if (isChecked) K.surfaceHi else K.surface,
+                    padding = 12.dp,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = isChecked,
+                            onCheckedChange = { checked ->
+                                selected = if (checked) selected + group.key else selected - group.key
+                            },
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        EmojiBadge(group.merged.type.emoji, size = 36.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                group.merged.title.ifBlank { group.merged.type.singular },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${group.items.size} copies → 1 · ${group.merged.displaySubtitle()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = K.dim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (group.hasPasswordConflict) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "Different passwords/PINs — keeps newest",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = K.warn,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        PrimaryButton(
+            text = if (removeTotal > 0) "Merge & remove $removeTotal ${if (removeTotal == 1) "duplicate" else "duplicates"}"
+            else "Select at least one group",
+            enabled = removeTotal > 0,
+            onClick = { onConfirm(chosenGroups) },
         )
     }
 }

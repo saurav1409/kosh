@@ -434,6 +434,24 @@ class MainVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun replaceVaultItems(next: List<VaultItem>, message: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val prev = koshApp.vaultStore.itemsNow()
+            koshApp.vaultStore.replaceAll(next)
+            koshApp.cloudSync.scheduleVaultPush()
+            notify(
+                text = message,
+                action = "Undo",
+                onAction = {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        koshApp.vaultStore.replaceAll(prev)
+                        koshApp.cloudSync.scheduleVaultPush()
+                    }
+                },
+            )
+        }
+    }
+
     data class VaultImportPreview(
         val items: List<VaultItem>,
         val byType: Map<VaultItemType, Int>,

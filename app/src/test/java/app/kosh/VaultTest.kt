@@ -2,6 +2,7 @@ package app.kosh
 
 import app.kosh.data.VaultCodec
 import app.kosh.data.VaultCustomField
+import app.kosh.data.VaultDedup
 import app.kosh.data.VaultExcel
 import app.kosh.data.VaultItem
 import app.kosh.data.VaultItemType
@@ -291,5 +292,116 @@ class VaultTest {
 
         val code = parsed.items.first { it.type == VaultItemType.IDENTITY }
         assertEquals("0079", code.fields["idNumber"])
+    }
+
+    @Test
+    fun dedup_mergesLoginVariants_preservesFieldsAndFlagsPasswordConflicts() {
+        val older = VaultItem(
+            id = "login-old",
+            type = VaultItemType.LOGIN,
+            title = "GitHub",
+            favorite = true,
+            tags = listOf("dev"),
+            fields = mapOf(
+                "url" to "https://www.github.com/login",
+                "username" to "saurav@example.com",
+                "password" to "oldPass123",
+                "recoveryEmail" to "backup@example.com",
+            ),
+            customFields = listOf(VaultCustomField(label = "Backup Code", value = "112233", secret = true)),
+            notes = "Old note",
+            createdAt = 1000L,
+            updatedAt = 2000L,
+        )
+        val newer = VaultItem(
+            id = "login-new",
+            type = VaultItemType.LOGIN,
+            title = "Github Account",
+            favorite = false,
+            tags = listOf("work"),
+            fields = mapOf(
+                "url" to "github.com",
+                "username" to "SAURAV@EXAMPLE.COM",
+                "password" to "newPass456",
+            ),
+            notes = "New note",
+            createdAt = 3000L,
+            updatedAt = 5000L,
+        )
+        val unrelated = VaultItem(
+            id = "login-other",
+            type = VaultItemType.LOGIN,
+            title = "GitLab",
+            fields = mapOf("url" to "https://gitlab.com", "username" to "saurav@example.com", "password" to "abc"),
+            updatedAt = 4000L,
+        )
+
+        val groups = VaultDedup.findGroups(listOf(older, newer, unrelated))
+        assertEquals(1, groups.size)
+        val g = groups.first()
+        assertEquals(1, g.removeCount)
+        assertTrue(g.hasPasswordConflict)
+        assertEquals("login-new", g.merged.id)
+        assertEquals("newPass456", g.merged.fields["password"])
+        assertEquals("backup@example.com", g.merged.fields["recoveryEmail"])
+        assertTrue(g.merged.favorite)
+        assertEquals(listOf("work", "dev"), g.merged.tags)
+        assertEquals(1, g.merged.customFields.size)
+        assertTrue(g.merged.notes.contains("New note"))
+        assertTrue(g.merged.notes.contains("Old note"))
+        assertEquals(1000L, g.merged.createdAt)
+
+        val cleaned = VaultDedup.applyRemoval(listOf(older, newer, unrelated), groups)
+        assertEquals(2, cleaned.size)
+        assertTrue(cleaned.any { it.id == "login-new" })
+        assertTrue(cleaned.any { it.id == "login-other" })
+        assertFalse(cleaned.any { it.id == "login-old" })
+    }
+
+    @Test
+    fun dedup_matchesBanksAndCardsByDigits_andLeavesUnselectedGroupsUntouched() {
+        val b1 = VaultItem(
+            id = "b1",
+            type = VaultItemType.BANK,
+            title = "HDFC Savings",
+            fields = mapOf("accountNumber" to "0012-3456-7890", "ifsc" to "HDFC0001234"),
+            updatedAt = 1000L,
+        )
+        val b2 = VaultItem(
+            id = "b2",
+            type = VaultItemType.BANK,
+            title = "HDFC Bank",
+            fields = mapOf("accountNumber" to "0012 3456 7890", "upiPin" to "1234"),
+            updatedAt = 2000L,
+        )
+        val c1 = VaultItem(
+            id = "c1",
+            type = VaultItemType.CARD,
+            title = "Amex",
+            fields = mapOf("cardNumber" to "3782 822463 10005", "pin" to "0420"),
+            updatedAt = 1000L,
+        )
+        val c2 = VaultItem(
+            id = "c2",
+            type = VaultItemType.CARD,
+            title = "Amex Platinum",
+            fields = mapOf("cardNumber" to "378282246310005", "pin" to "0420"),
+            updatedAt = 3000L,
+        )
+
+        val all = listOf(b1, b2, c1, c2)
+        val groups = VaultDedup.findGroups(all)
+        assertEquals(2, groups.size)
+        assertTrue(groups.none { it.hasPasswordConflict })
+
+        // Apply only the bank group, leaving cards untouched
+        val bankOnly = groups.filter { it.merged.type == VaultItemType.BANK }
+        val result = VaultDedup.applyRemoval(all, bankOnly)
+        assertEquals(3, result.size)
+        val mergedBank = result.first { it.type == VaultItemType.BANK }
+        assertEquals("b2", mergedBank.id)
+        assertEquals("HDFC0001234", mergedBank.fields["ifsc"])
+        assertEquals("1234", mergedBank.fields["upiPin"])
+        assertEquals(2, result.count { it.type == VaultItemType.CARD })
     }
 }
