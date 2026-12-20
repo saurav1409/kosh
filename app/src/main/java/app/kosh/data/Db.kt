@@ -118,7 +118,7 @@ interface KoshDao {
         Account::class, Txn::class, Category::class, Holding::class, Person::class, NwPoint::class, MerchantRule::class,
         MissedAlert::class, Recurring::class, Setting::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class KoshDb : RoomDatabase() {
@@ -186,6 +186,10 @@ abstract class KoshDb : RoomDatabase() {
                             "UPDATE txns SET syncId = lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-' || " +
                                 "hex(randomblob(2)) || '-' || hex(randomblob(2)) || '-' || hex(randomblob(6)))"
                         )
+                    }
+                }, object : androidx.room.migration.Migration(10, 11) {
+                    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE txns ADD COLUMN warranty TEXT")
                     }
                 })
                 .build()

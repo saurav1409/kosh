@@ -65,6 +65,7 @@ import app.kosh.data.Source
 import app.kosh.data.Txn
 import app.kosh.data.TxnType
 import app.kosh.data.tagList
+import app.kosh.data.warrantyInfo
 
 @Composable
 fun Panel(
@@ -360,6 +361,7 @@ fun TxnRow(t: Txn, data: AppData, onClick: () -> Unit, modifier: Modifier = Modi
                 data.accountLabel(t),
                 "auto".takeIf { t.source == Source.SMS || t.source == Source.NOTIFICATION },
                 "📎 proof".takeIf { t.photo != null },
+                t.warrantyInfo()?.shortBadge(),
                 t.tagList().joinToString(" ") { "#$it" }.ifEmpty { null },
             ).joinToString(" · ")
             if (sub.isNotEmpty()) {

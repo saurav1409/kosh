@@ -49,7 +49,7 @@ object Backup {
         .put("timestamp", it.timestamp).put("source", it.source.name).put("reviewed", it.reviewed)
         .putOpt("rawText", it.rawText).putOpt("refNo", it.refNo).putOpt("altText", it.altText)
         .putOpt("personId", it.personId).putOpt("holdingId", it.holdingId).putOpt("tags", it.tags)
-        .putOpt("photo", it.photo).putOpt("refundFor", it.refundFor).putOpt("recurringId", it.recurringId)
+        .putOpt("photo", it.photo).putOpt("warranty", it.warranty).putOpt("refundFor", it.refundFor).putOpt("recurringId", it.recurringId)
 
     fun categoryJson(it: Category): JSONObject =
         JSONObject().put("name", it.name).put("emoji", it.emoji).put("income", it.income).putOpt("budget", it.budget)
@@ -138,7 +138,7 @@ object Backup {
         source = Source.valueOf(o.optString("source", "IMPORT")), reviewed = o.optBoolean("reviewed", true),
         rawText = o.str("rawText"), refNo = o.str("refNo"), altText = o.str("altText"),
         personId = o.long("personId"), holdingId = o.long("holdingId"), tags = o.str("tags"),
-        photo = o.str("photo"), refundFor = o.str("refundFor"), recurringId = o.long("recurringId"),
+        photo = o.str("photo"), warranty = o.str("warranty"), refundFor = o.str("refundFor"), recurringId = o.long("recurringId"),
         syncId = o.str("syncId") ?: newSyncId(),
     )
 

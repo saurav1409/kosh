@@ -1,5 +1,6 @@
 package app.kosh.ui
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -17,6 +18,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,7 +36,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -45,6 +51,9 @@ import java.io.File
 import app.kosh.data.AccountType
 import app.kosh.data.AppData
 import app.kosh.data.Dedup
+import app.kosh.data.ReceiptAttachment
+import app.kosh.data.WarrantyCodec
+import app.kosh.data.WarrantyInfo
 import app.kosh.data.date
 import app.kosh.data.Special
 import app.kosh.data.Txn
@@ -52,7 +61,10 @@ import app.kosh.data.TxnType
 import app.kosh.data.cleanTags
 import app.kosh.data.toLocalDate
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.time.ZoneOffset
 
 /**
@@ -85,6 +97,7 @@ fun TxnSheet(
     /** Joins this captured alert with another one for the same payment (see [Dedup.repeats]). */
     onJoin: (Txn, Txn) -> Unit = { _, _ -> },
     onCrossCurrency: (() -> Unit)? = null,
+    onEnsureReceipt: (suspend (String) -> Result<File>)? = null,
 ) {
     // A draft that has never been saved (for example one started from an alert) counts as new.
     val isNew = initial == null || initial.id == 0L
@@ -122,6 +135,8 @@ fun TxnSheet(
     var addingPerson by remember { mutableStateOf(data.people.isEmpty() || (startLending && initial == null)) }
     var newPersonName by remember { mutableStateOf("") }
     var photo by remember { mutableStateOf(initial?.photo) }
+    var warrantyDraft by remember { mutableStateOf(WarrantyCodec.parse(initial?.warranty) ?: WarrantyInfo()) }
+    var showWarranty by remember { mutableStateOf(!warrantyDraft.isEmpty()) }
     var repeat by remember { mutableStateOf(false) }
     var tags by remember { mutableStateOf(initial?.tags?.replace(",", ", ") ?: "") }
     var refundFor by remember { mutableStateOf(initial?.refundFor) }
@@ -205,6 +220,7 @@ fun TxnSheet(
                 val base = initial ?: Txn(amount = value, type = type, category = "", timestamp = ts)
                 val common = base.copy(
                     amount = value, type = type, timestamp = ts, personId = null, holdingId = null, tags = cleanTags(tags), photo = photo,
+                    warranty = WarrantyCodec.write(warrantyDraft),
                     refundFor = if (type == TxnType.INCOME && chosen == "Refund") refundFor else null,
                 )
                 val saved = when {
@@ -502,6 +518,28 @@ fun TxnSheet(
                 else -> "＋ Tags, proof & repeat"
             }
             Chip(moreLabel, showMore || extraCount > 0, { showMore = !showMore })
+            if (!splitting) {
+                val hasWarranty = !warrantyDraft.isEmpty()
+                val warrantyLabel = when {
+                    showWarranty -> "Hide warranty"
+                    hasWarranty -> warrantyDraft.shortBadge() ?: "🛡️ Receipt & warranty"
+                    else -> "🛡️ Receipt & warranty"
+                }
+                Chip(warrantyLabel, showWarranty || hasWarranty, { showWarranty = !showWarranty })
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showWarranty && !splitting,
+            enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+            exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+        ) {
+            WarrantySection(
+                draft = warrantyDraft,
+                purchaseDate = ts.toLocalDate(),
+                onChange = { warrantyDraft = it },
+                onEnsureReceipt = onEnsureReceipt,
+            )
         }
 
         AnimatedVisibility(
@@ -556,6 +594,242 @@ fun TxnSheet(
     }
 
     if (pickDate) DayPicker(ts, { ts = it }) { pickDate = false }
+}
+
+private val WARRANTY_DATE_FMT = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
+
+@Composable
+private fun WarrantySection(
+    draft: WarrantyInfo,
+    purchaseDate: LocalDate,
+    onChange: (WarrantyInfo) -> Unit,
+    onEnsureReceipt: (suspend (String) -> Result<File>)?,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var statusErr by remember { mutableStateOf<String?>(null) }
+    var viewingImage by remember { mutableStateOf<String?>(null) }
+    var pickExpiryFor by remember { mutableStateOf<String?>(null) } // "main" | "ext"
+
+    fun importUri(uri: Uri) {
+        busy = true
+        statusErr = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { Proofs.importAttachment(context, uri) }
+            busy = false
+            res.onSuccess { att ->
+                onChange(draft.copy(attachments = draft.attachments + att))
+            }.onFailure { e ->
+                statusErr = e.message ?: "Couldn't attach that file"
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(::importUri)
+    }
+    var shot by remember { mutableStateOf<File?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val f = shot
+        if (ok && f != null && f.length() > 0) importUri(Uri.fromFile(f))
+    }
+
+    fun openAttachment(att: ReceiptAttachment, share: Boolean) {
+        busy = true
+        statusErr = null
+        scope.launch {
+            val fileRes = withContext(Dispatchers.IO) {
+                Proofs.file(context, att.id)?.let { Result.success(it) }
+                    ?: onEnsureReceipt?.invoke(att.id)
+                    ?: Result.failure(IllegalStateException("File not found on this device"))
+            }
+            busy = false
+            fileRes.onSuccess {
+                if (!share && !att.isPdf) {
+                    viewingImage = att.id
+                    return@onSuccess
+                }
+                val uri = Proofs.contentUri(context, att.id)
+                if (uri == null) {
+                    statusErr = "Could not open file"
+                    return@onSuccess
+                }
+                val intent = if (share) {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = att.mimeType
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, att.mimeType)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                runCatching {
+                    context.startActivity(if (share) Intent.createChooser(intent, "Share ${att.name}") else intent)
+                }.onFailure {
+                    statusErr = if (att.isPdf) "No PDF viewer app found on this phone" else "Could not open file"
+                }
+            }.onFailure { e ->
+                statusErr = e.message ?: "Could not load attachment"
+            }
+        }
+    }
+
+    Panel(color = K.surfaceHi, padding = 14.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("Receipt & warranty", Modifier.weight(1f))
+                if (!draft.isEmpty()) {
+                    Text(
+                        "Clear",
+                        color = K.neg,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.clickable { onChange(WarrantyInfo()) },
+                    )
+                }
+            }
+
+            // Attachments (PDF / JPG / PNG / HEIC)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip("📄  PDF / Image", false, {
+                    filePicker.launch(arrayOf("application/pdf", "image/*"))
+                })
+                Chip("📷  Camera", false, {
+                    runCatching {
+                        val (file, uri) = Proofs.cameraTarget(context)
+                        file.delete()
+                        shot = file
+                        camera.launch(uri)
+                    }.onFailure { statusErr = "Could not open camera" }
+                })
+            }
+
+            if (draft.attachments.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    draft.attachments.forEach { att ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(K.surface)
+                                .clickable { openAttachment(att, share = false) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(if (att.isPdf) "📄" else "🖼️")
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    att.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val meta = listOfNotNull(
+                                    if (att.isPdf) "PDF" else "Image",
+                                    Proofs.formatBytes(att.sizeBytes).takeIf { it.isNotEmpty() },
+                                    "Tap to view",
+                                ).joinToString(" · ")
+                                Text(meta, color = K.dim, style = MaterialTheme.typography.labelSmall)
+                            }
+                            IconButton(
+                                onClick = { openAttachment(att, share = true) },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.Share, "Share", tint = K.dim, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    onChange(draft.copy(attachments = draft.attachments.filterNot { it.id == att.id }))
+                                },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.Close, "Remove", tint = K.dim, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+            if (busy) Text("Processing file…", color = K.dim, style = MaterialTheme.typography.bodySmall)
+            statusErr?.let { Text(it, color = K.neg, style = MaterialTheme.typography.bodySmall) }
+
+            // Warranty expiry date + presets
+            Label("Warranty expiry")
+            val parsedMain = draft.expiryDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip(
+                    parsedMain?.let { "📅  ${it.format(WARRANTY_DATE_FMT)}" } ?: "📅  Pick date",
+                    parsedMain != null,
+                    { pickExpiryFor = "main" },
+                )
+                listOf("6 mo" to 6L, "1 yr" to 12L, "2 yr" to 24L, "3 yr" to 36L, "5 yr" to 60L).forEach { (lbl, months) ->
+                    val target = purchaseDate.plusMonths(months).toString()
+                    Chip(lbl, draft.expiryDate == target, { onChange(draft.copy(expiryDate = target)) })
+                }
+                if (draft.expiryDate != null) {
+                    Chip("✕", false, { onChange(draft.copy(expiryDate = null)) })
+                }
+            }
+
+            draft.daysUntilExpiry()?.let { days ->
+                val tone = when {
+                    days < 0 -> K.neg
+                    days <= 30 -> K.warn
+                    else -> K.pos
+                }
+                val txt = when {
+                    days < 0 -> "Expired ${-days} ${if (days == -1L) "day" else "days"} ago"
+                    days == 0L -> "Expires today"
+                    else -> "$days ${if (days == 1L) "day" else "days"} of warranty remaining"
+                }
+                Text(txt, color = tone, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+            }
+
+            // Optional extended warranty / product details
+            val parsedExt = draft.extendedExpiryDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip(
+                    parsedExt?.let { "🛡️  Extended: ${it.format(WARRANTY_DATE_FMT)}" } ?: "＋ Extended warranty date",
+                    parsedExt != null,
+                    { pickExpiryFor = "ext" },
+                )
+                if (draft.extendedExpiryDate != null) {
+                    Chip("✕", false, { onChange(draft.copy(extendedExpiryDate = null)) })
+                }
+            }
+
+            Field("Brand / Model (optional)", draft.brandModel, { onChange(draft.copy(brandModel = it)) })
+            Field("Serial / IMEI number (optional)", draft.serialNumber, { onChange(draft.copy(serialNumber = it)) })
+            Field("Support phone or claim URL (optional)", draft.supportContact, { onChange(draft.copy(supportContact = it)) })
+            Field("Warranty notes (optional)", draft.notes, { onChange(draft.copy(notes = it)) })
+        }
+    }
+
+    viewingImage?.let { imgId ->
+        ProofViewer(imgId) { viewingImage = null }
+    }
+
+    pickExpiryFor?.let { which ->
+        val cur = (if (which == "ext") draft.extendedExpiryDate else draft.expiryDate)
+            ?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            ?: purchaseDate.plusYears(1)
+        val initialMs = cur.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        DayPicker(
+            ts = initialMs,
+            onPick = { pickedMs ->
+                val pickedDate = Instant.ofEpochMilli(pickedMs).atZone(ZoneId.systemDefault()).toLocalDate().toString()
+                onChange(
+                    if (which == "ext") draft.copy(extendedExpiryDate = pickedDate)
+                    else draft.copy(expiryDate = pickedDate)
+                )
+            },
+            onClose = { pickExpiryFor = null },
+        )
+    }
 }
 
 /**

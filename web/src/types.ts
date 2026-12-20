@@ -49,6 +49,7 @@ export interface Txn {
   holdingId?: number | null;
   tags?: string | null;
   photo?: string | null;
+  warranty?: string | null;
   refundFor?: string | null;
   recurringId?: number | null;
   /** Stable id shared by every device, used by sync to tell transactions apart. */

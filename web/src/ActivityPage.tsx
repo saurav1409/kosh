@@ -14,8 +14,9 @@ import {
   TxnType,
   WorkspaceState,
 } from './types';
+import { parseWarranty, warrantyShortBadge } from './warranty';
 
-export type SourceFilter = 'ALL' | 'AUTO' | 'MANUAL' | 'UNREVIEWED';
+export type SourceFilter = 'ALL' | 'AUTO' | 'MANUAL' | 'UNREVIEWED' | 'WARRANTY';
 export type SortMode = 'newest' | 'oldest' | 'amount_desc' | 'amount_asc';
 
 export interface ActivityFilter {
@@ -211,6 +212,7 @@ export function ActivityPage({
       if (filter.source === 'AUTO' && t.source !== 'SMS' && t.source !== 'NOTIFICATION') return false;
       if (filter.source === 'MANUAL' && t.source !== 'MANUAL') return false;
       if (filter.source === 'UNREVIEWED' && t.reviewed) return false;
+      if (filter.source === 'WARRANTY' && !parseWarranty(t.warranty)) return false;
 
       if (q) {
         const acc1 = t.accountId != null ? derived.accountMap.get(t.accountId)?.name.toLowerCase() || '' : '';
@@ -332,7 +334,7 @@ export function ActivityPage({
             {t.note || t.category}
           </div>
           <div className="dim" style={{ fontSize: 12 }}>
-            {[dateSub, t.note ? t.category : null, accName, t.tags ? t.tags : null]
+            {[dateSub, t.note ? t.category : null, accName, warrantyShortBadge(parseWarranty(t.warranty)), t.tags ? t.tags : null]
               .filter(Boolean)
               .join(' · ')}
           </div>
@@ -393,12 +395,24 @@ export function ActivityPage({
           {(['ALL', 'EXPENSE', 'INCOME', 'TRANSFER'] as const).map((tf) => (
             <button
               key={tf}
-              className={`chip ${typeFilter === tf ? 'active' : ''}`}
-              onClick={() => onTypeFilter(tf)}
+              className={`chip ${typeFilter === tf && filter.source !== 'WARRANTY' ? 'active' : ''}`}
+              onClick={() => {
+                onTypeFilter(tf);
+                if (filter.source === 'WARRANTY') onFilter({ ...filter, source: 'ALL' });
+              }}
             >
               {tf === 'ALL' ? 'All' : tf === 'EXPENSE' ? 'Spending' : tf === 'INCOME' ? 'Income' : 'Transfers'}
             </button>
           ))}
+          <button
+            type="button"
+            className={`chip ${filter.source === 'WARRANTY' ? 'active' : ''}`}
+            onClick={() =>
+              onFilter({ ...filter, source: filter.source === 'WARRANTY' ? 'ALL' : 'WARRANTY' })
+            }
+          >
+            🛡️ Warranties
+          </button>
         </div>
 
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>

@@ -199,6 +199,7 @@ class CloudSync(
 
     private fun metaCol(uid: String) = firestore.collection("users").document(uid).collection("kosh_meta")
     private fun vaultRef(uid: String) = firestore.collection("users").document(uid).collection("kosh_vault").document("vault")
+    private fun filesCol(uid: String) = firestore.collection("users").document(uid).collection("kosh_files")
 
     // ------------------------------------------------------------------ accounts, categories and the rest
 
@@ -519,6 +520,87 @@ class CloudSync(
         }
         bases.setVault(items.associate { it.id to SyncMerge.vaultHash(it) })
         _status.value = _status.value.copy(vault = VaultSync.ON)
+    }
+
+    // ------------------------------------------------------------------ receipt & warranty files (lazy cloud sync)
+
+    /** Uploads a local receipt/warranty file (PDF or compressed image) to Firestore `kosh_files/{id}` (chunked if > 550 KB). */
+    suspend fun uploadReceiptFile(att: ReceiptAttachment, file: File): Result<Unit> = runCatching {
+        val uid = _status.value.uid ?: error("Not signed in")
+        val bytes = file.readBytes()
+        val chunkBytes = 550_000
+        val chunks = buildList {
+            var offset = 0
+            while (offset < bytes.size) {
+                val end = minOf(offset + chunkBytes, bytes.size)
+                add(android.util.Base64.encodeToString(bytes.copyOfRange(offset, end), android.util.Base64.NO_WRAP))
+                offset = end
+            }
+            if (isEmpty()) add("")
+        }
+        require(chunks.size <= 6) { "File exceeds maximum sync size" }
+        val docRef = filesCol(uid).document(att.id)
+        docRef.set(
+            mapOf(
+                "fileId" to att.id,
+                "name" to att.name.take(180),
+                "mimeType" to att.mimeType.take(80),
+                "sizeBytes" to bytes.size.toLong(),
+                "chunkCount" to chunks.size,
+                "data" to chunks[0],
+                "updatedAt" to System.currentTimeMillis(),
+                "updatedBy" to deviceId,
+            )
+        ).await()
+        for (i in 1 until chunks.size) {
+            docRef.collection("chunks").document(i.toString()).set(
+                mapOf(
+                    "index" to i,
+                    "data" to chunks[i],
+                )
+            ).await()
+        }
+    }
+
+    fun uploadReceiptFileAsync(att: ReceiptAttachment, file: File) {
+        if (_status.value.uid == null || !file.exists()) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { uploadReceiptFile(att, file) }
+        }
+    }
+
+    /** Downloads a receipt/warranty file from Firestore `kosh_files/{fileId}` and caches it to [target]. */
+    suspend fun downloadReceiptFile(fileId: String, target: File): Result<File> = runCatching {
+        val uid = _status.value.uid ?: error("Sign in to download synced receipts")
+        val docRef = filesCol(uid).document(fileId)
+        val snap = docRef.get().await()
+        if (!snap.exists()) error("Receipt file not found in cloud yet")
+        val chunkCount = (snap.getLong("chunkCount") ?: 1L).toInt().coerceIn(1, 6)
+        val out = java.io.ByteArrayOutputStream()
+        val first = snap.getString("data").orEmpty()
+        if (first.isNotEmpty()) out.write(android.util.Base64.decode(first, android.util.Base64.DEFAULT))
+        for (i in 1 until chunkCount) {
+            val cSnap = docRef.collection("chunks").document(i.toString()).get().await()
+            val part = cSnap.getString("data").orEmpty()
+            if (part.isNotEmpty()) out.write(android.util.Base64.decode(part, android.util.Base64.DEFAULT))
+        }
+        target.writeBytes(out.toByteArray())
+        target
+    }
+
+    fun deleteReceiptFileAsync(fileId: String) {
+        val uid = _status.value.uid ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val docRef = filesCol(uid).document(fileId)
+                val snap = docRef.get().await()
+                val chunkCount = (snap.getLong("chunkCount") ?: 1L).toInt().coerceIn(1, 6)
+                for (i in 1 until chunkCount) {
+                    runCatching { docRef.collection("chunks").document(i.toString()).delete().await() }
+                }
+                docRef.delete().await()
+            }
+        }
     }
 }
 

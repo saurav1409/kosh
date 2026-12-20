@@ -847,6 +847,7 @@ private fun KoshRoot(
                     // Lent to or borrowed from someone not listed yet: add them, starting from nothing owed.
                     val t = newPerson?.let { txn.copy(personId = dao.put(Person(name = it, amount = 0.0))) } ?: txn
                     val joined = saveTxn(t, previous?.takeIf { it.id != 0L })
+                    vm.syncTxnReceipts(t, previous)
                     if (joined != null) vm.notify("Matched to the bank alert already captured (${joined.note.ifBlank { joined.category }})")
                     missed?.let { dao.dismissMissed(it.id) }
                     if (repeat) {
@@ -868,6 +869,7 @@ private fun KoshRoot(
             },
             onDismiss = { adding = false; editing = null; fromMissed = null; lendingStart = false },
             onCrossCurrency = { showFxSheet = true },
+            onEnsureReceipt = vm::ensureReceiptLocal,
         )
     }
 

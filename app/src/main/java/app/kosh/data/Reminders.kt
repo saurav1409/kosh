@@ -78,6 +78,22 @@ object Reminders {
                 "${money(r.amount)} ${if (r.type == TxnType.INCOME) "expected" else "repeats ${r.cadence.label.lowercase()}"}", date, left, notify = false,
             )
         }
+        for (t in data.txns) {
+            val w = t.warrantyInfo() ?: continue
+            val date = w.effectiveExpiry() ?: continue
+            if (date < today) continue
+            val left = days(date)
+            val name = w.brandModel.ifBlank { t.note.ifBlank { t.category } }
+            val detail = buildString {
+                append("Purchased ${money(t.amount)}")
+                if (w.serialNumber.isNotBlank()) append(" · S/N ${w.serialNumber}")
+            }
+            out += Reminder(
+                "warranty:${t.syncId}:$date:$left", "🛡️", "$name warranty expires",
+                detail, date, left,
+                notify = left == 30 || left == 7 || left == 0,
+            )
+        }
         return out.filter { it.daysLeft in 0..withinDays }.sortedBy { it.daysLeft }
     }
 

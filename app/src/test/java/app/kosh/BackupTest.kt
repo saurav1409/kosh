@@ -35,6 +35,7 @@ class BackupTest {
                 id = 41, amount = 99.75, type = TxnType.TRANSFER, accountId = 7, toAccountId = 8, category = "Investment",
                 note = "SIP", timestamp = 1_763_000_000_000, source = Source.SMS, reviewed = false, rawText = "Rs 99.75 debited",
                 refNo = "UPI123", altText = "second alert", personId = 3, holdingId = 5, tags = "goa-trip,reimbursable", photo = "proof-1.jpg",
+                warranty = """{"expiryDate":"2028-11-05","brandModel":"Sony WH-1000XM5","serialNumber":"SN-42"}""",
                 refundFor = "Shopping", recurringId = 9L,
             ),
         ),

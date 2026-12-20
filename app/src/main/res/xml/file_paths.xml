@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The only folder shared with another app: where the camera app writes a new proof picture. -->
+<!-- Folders shared with other apps: camera capture target and saved receipt/warranty proofs. -->
 <paths>
     <cache-path name="camera" path="camera/" />
+    <files-path name="proofs" path="proofs/" />
 </paths>

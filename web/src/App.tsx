@@ -43,6 +43,22 @@ import { saveMonthTxns, saveVaultItems, saveWorkspaceMeta, subscribeVault, subsc
 import { parseVaultPayload, VaultItem } from './vaultTypes';
 import { VaultUnlock } from './VaultUnlock';
 import { isSealed, open as openVault, saltOf, sameSalt, VaultKey } from './vaultCrypto';
+import {
+  addMonthsIso,
+  daysUntilExpiry,
+  deleteReceiptFile,
+  downloadReceiptFile,
+  EMPTY_WARRANTY,
+  formatBytes,
+  isWarrantyEmpty,
+  parseWarranty,
+  prepareReceiptFile,
+  ReceiptAttachment,
+  serializeWarranty,
+  uploadReceiptFile,
+  WarrantyInfo,
+  warrantyShortBadge,
+} from './warranty';
 
 /** Same transaction: by the sync id every device shares, or by row id for older records without one. */
 const sameTxn = (a: Txn, b: Txn) => (a.syncId && b.syncId ? a.syncId === b.syncId : a.id === b.id);
@@ -478,6 +494,7 @@ export default function App() {
 
       {ws && editingTxn && (
         <TxnModal
+          uid={user.uid}
           ws={ws}
           initial={'id' in editingTxn ? editingTxn : null}
           defaultDate={'id' in editingTxn ? undefined : editingTxn.newDate}
@@ -497,6 +514,10 @@ export default function App() {
             const mKey = monthKeyOf(txn.timestamp);
             const nextList = (ws.txnsByMonth[mKey] || []).filter((x) => !sameTxn(x, txn));
             await saveMonthTxns(user.uid, ws.currency.code, mKey, nextList);
+            const w = parseWarranty(txn.warranty);
+            if (w?.attachments.length) {
+              w.attachments.forEach((a) => void deleteReceiptFile(user.uid, a.id));
+            }
             setEditingTxn(null);
             showToast('Deleted & synced to phone');
           }}
@@ -1455,6 +1476,7 @@ function DonutChart({ values, centerTop, centerMain }: { values: number[]; cente
 }
 
 function TxnModal({
+  uid,
   ws,
   initial,
   defaultDate,
@@ -1462,6 +1484,7 @@ function TxnModal({
   onSave,
   onDelete,
 }: {
+  uid: string;
   ws: WorkspaceState;
   initial: Txn | null;
   defaultDate?: string;
@@ -1482,34 +1505,107 @@ function TxnModal({
     const d = new Date(initial?.timestamp || Date.now());
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   });
+  const initialWarranty = useMemo(() => parseWarranty(initial?.warranty) || EMPTY_WARRANTY, [initial]);
+  const [warranty, setWarranty] = useState<WarrantyInfo>(initialWarranty);
+  const [showWarranty, setShowWarranty] = useState(() => !isWarrantyEmpty(parseWarranty(initial?.warranty)));
+  const [pendingFiles, setPendingFiles] = useState<Record<string, Uint8Array>>({});
+  const [fileBusy, setFileBusy] = useState(false);
+  const [fileErr, setFileErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const cats = ws.meta.categories.filter((c) => (type === 'INCOME' ? c.income : !c.income));
+
+  const handleAttachFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setFileBusy(true);
+    setFileErr(null);
+    try {
+      const addedAtts: ReceiptAttachment[] = [];
+      const addedBytes: Record<string, Uint8Array> = {};
+      for (const f of Array.from(files)) {
+        const { att, bytes } = await prepareReceiptFile(f);
+        addedAtts.push(att);
+        addedBytes[att.id] = bytes;
+      }
+      setPendingFiles((prev) => ({ ...prev, ...addedBytes }));
+      setWarranty((prev) => ({ ...prev, attachments: [...prev.attachments, ...addedAtts] }));
+    } catch (err) {
+      setFileErr(err instanceof Error ? err.message : 'Could not attach file');
+    } finally {
+      setFileBusy(false);
+    }
+  };
+
+  const handleOpenAttachment = async (att: ReceiptAttachment) => {
+    setFileBusy(true);
+    setFileErr(null);
+    try {
+      let bytes = pendingFiles[att.id];
+      let mime = att.mimeType;
+      if (!bytes) {
+        const dl = await downloadReceiptFile(uid, att.id);
+        bytes = dl.bytes;
+        mime = dl.mimeType;
+      }
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy], { type: mime });
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank', 'noopener');
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (err) {
+      setFileErr(err instanceof Error ? err.message : 'Could not load receipt file');
+    } finally {
+      setFileBusy(false);
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const val = parseFloat(amount);
     if (!val || val <= 0) return;
     setSaving(true);
-    const [y, m, day] = dateStr.split('-').map(Number);
-    const ts = new Date(y, m - 1, day, 12, 0).getTime();
-    const txn: Txn = {
-      ...(initial || {
-        id: Date.now(),
-        syncId: crypto.randomUUID(),
-        source: 'MANUAL',
-        reviewed: true,
-      }),
-      amount: val,
-      type,
-      category: type === 'TRANSFER' ? initial?.category || 'Transfer' : category,
-      accountId: accountId === '' ? null : Number(accountId),
-      toAccountId: type === 'TRANSFER' && toAccountId !== '' ? Number(toAccountId) : null,
-      note: note.trim(),
-      timestamp: ts,
-    };
-    await onSave(txn, initial ? monthKeyOf(initial.timestamp) : null);
-    setSaving(false);
+    setFileErr(null);
+    try {
+      // Upload any newly attached receipt files to Firestore
+      for (const att of warranty.attachments) {
+        const bytes = pendingFiles[att.id];
+        if (bytes) {
+          await uploadReceiptFile(uid, att, bytes);
+        }
+      }
+      // Clean up any removed attachments from Firestore
+      const nextIds = new Set(warranty.attachments.map((a) => a.id));
+      for (const prevAtt of initialWarranty.attachments) {
+        if (!nextIds.has(prevAtt.id)) {
+          void deleteReceiptFile(uid, prevAtt.id);
+        }
+      }
+
+      const [y, m, day] = dateStr.split('-').map(Number);
+      const ts = new Date(y, m - 1, day, 12, 0).getTime();
+      const txn: Txn = {
+        ...(initial || {
+          id: Date.now(),
+          syncId: crypto.randomUUID(),
+          source: 'MANUAL',
+          reviewed: true,
+        }),
+        amount: val,
+        type,
+        category: type === 'TRANSFER' ? initial?.category || 'Transfer' : category,
+        accountId: accountId === '' ? null : Number(accountId),
+        toAccountId: type === 'TRANSFER' && toAccountId !== '' ? Number(toAccountId) : null,
+        note: note.trim(),
+        timestamp: ts,
+        warranty: serializeWarranty(warranty),
+      };
+      await onSave(txn, initial ? monthKeyOf(initial.timestamp) : null);
+    } catch (err) {
+      setFileErr(err instanceof Error ? err.message : 'Could not save receipt files');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -1605,6 +1701,210 @@ function TxnModal({
             <input className="input" placeholder="Note / Merchant" value={note} onChange={(e) => setNote(e.target.value)} />
           </div>
         </div>
+
+        {/* Opt-in Receipt & Warranty section (collapsed by default for fast entry) */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <button
+            type="button"
+            className={`chip ${showWarranty || !isWarrantyEmpty(warranty) ? 'active' : ''}`}
+            onClick={() => setShowWarranty((s) => !s)}
+          >
+            {showWarranty
+              ? 'Hide receipt & warranty'
+              : warrantyShortBadge(warranty) || '🛡️ Add receipt & warranty'}
+          </button>
+          {showWarranty && !isWarrantyEmpty(warranty) && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ padding: '4px 10px', fontSize: 12, color: 'var(--neg)' }}
+              onClick={() => setWarranty(EMPTY_WARRANTY)}
+            >
+              Clear warranty
+            </button>
+          )}
+        </div>
+
+        {showWarranty && (
+          <div
+            style={{
+              background: 'var(--surface-hi)',
+              borderRadius: 16,
+              padding: 14,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              border: '1px solid var(--line)',
+            }}
+          >
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Receipts & warranty files (PDF, JPG, PNG, HEIC)
+              </div>
+              <label className="btn btn-ghost" style={{ display: 'inline-flex', cursor: 'pointer', fontSize: 13 }}>
+                <Plus size={14} /> Attach PDF / Image
+                <input
+                  type="file"
+                  accept="application/pdf,image/jpeg,image/png,image/heic,image/heif,image/webp,.pdf,.jpg,.jpeg,.png,.heic"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    void handleAttachFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              {warranty.attachments.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                  {warranty.attachments.map((att) => (
+                    <div
+                      key={att.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        background: 'var(--surface)',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <span>{att.mimeType === 'application/pdf' ? '📄' : '🖼️'}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenAttachment(att)}
+                        style={{
+                          flex: 1,
+                          textAlign: 'left',
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--text)',
+                          cursor: 'pointer',
+                          minWidth: 0,
+                          padding: 0,
+                        }}
+                      >
+                        <div style={{ fontSize: 13, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {att.name}
+                        </div>
+                        <div className="dim" style={{ fontSize: 11 }}>
+                          {[att.mimeType === 'application/pdf' ? 'PDF' : 'Image', formatBytes(att.sizeBytes), 'Click to open']
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ padding: 4 }}
+                        title="Remove file"
+                        onClick={() =>
+                          setWarranty((prev) => ({
+                            ...prev,
+                            attachments: prev.attachments.filter((a) => a.id !== att.id),
+                          }))
+                        }
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {fileBusy && <div className="dim" style={{ fontSize: 12, marginTop: 6 }}>Processing file…</div>}
+              {fileErr && <div className="neg" style={{ fontSize: 12, marginTop: 6 }}>{fileErr}</div>}
+            </div>
+
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Warranty expiry date
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                {[
+                  ['6 mo', 6],
+                  ['1 yr', 12],
+                  ['2 yr', 24],
+                  ['3 yr', 36],
+                  ['5 yr', 60],
+                ].map(([lbl, months]) => {
+                  const target = addMonthsIso(dateStr, Number(months));
+                  return (
+                    <button
+                      key={lbl}
+                      type="button"
+                      className={`chip ${warranty.expiryDate === target ? 'active' : ''}`}
+                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      onClick={() => setWarranty((w) => ({ ...w, expiryDate: target }))}
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="grid-2">
+                <div>
+                  <div className="dim" style={{ fontSize: 11, marginBottom: 4 }}>Manufacturer expiry</div>
+                  <input
+                    className="input"
+                    type="date"
+                    value={warranty.expiryDate || ''}
+                    onChange={(e) => setWarranty((w) => ({ ...w, expiryDate: e.target.value || undefined }))}
+                  />
+                </div>
+                <div>
+                  <div className="dim" style={{ fontSize: 11, marginBottom: 4 }}>Extended warranty (optional)</div>
+                  <input
+                    className="input"
+                    type="date"
+                    value={warranty.extendedExpiryDate || ''}
+                    onChange={(e) => setWarranty((w) => ({ ...w, extendedExpiryDate: e.target.value || undefined }))}
+                  />
+                </div>
+              </div>
+              {(() => {
+                const days = daysUntilExpiry(warranty);
+                if (days === null) return null;
+                const color = days < 0 ? 'var(--neg)' : days <= 30 ? '#f5b971' : 'var(--pos)';
+                const txt =
+                  days < 0
+                    ? `Expired ${-days} ${days === -1 ? 'day' : 'days'} ago`
+                    : days === 0
+                    ? 'Expires today'
+                    : `${days} ${days === 1 ? 'day' : 'days'} of warranty remaining`;
+                return <div style={{ fontSize: 12, fontWeight: 500, color, marginTop: 6 }}>{txt}</div>;
+              })()}
+            </div>
+
+            <div className="grid-2">
+              <input
+                className="input"
+                placeholder="Brand / Model (optional)"
+                value={warranty.brandModel}
+                onChange={(e) => setWarranty((w) => ({ ...w, brandModel: e.target.value }))}
+              />
+              <input
+                className="input"
+                placeholder="Serial / IMEI (optional)"
+                value={warranty.serialNumber}
+                onChange={(e) => setWarranty((w) => ({ ...w, serialNumber: e.target.value }))}
+              />
+            </div>
+            <div className="grid-2">
+              <input
+                className="input"
+                placeholder="Support phone / claim URL"
+                value={warranty.supportContact}
+                onChange={(e) => setWarranty((w) => ({ ...w, supportContact: e.target.value }))}
+              />
+              <input
+                className="input"
+                placeholder="Warranty notes (optional)"
+                value={warranty.notes}
+                onChange={(e) => setWarranty((w) => ({ ...w, notes: e.target.value }))}
+              />
+            </div>
+          </div>
+        )}
 
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
           {initial && (

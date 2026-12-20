@@ -39,6 +39,24 @@ rules_version = '2';
 //      - payload: string (required, <= 900000 UTF-8 bytes) - JSON snapshot of critical
 //        vault items (logins, bank accounts, cards, IDs, secure notes)
 //
+// 4. Collection: users/{userId}/kosh_files
+//    Document ID: {fileId} — 4 to 120 safe identifier chars (^[A-Za-z0-9._-]{4,120}$)
+//    Fields (all required, no extraneous fields allowed):
+//      - fileId: string (required, immutable, 4-120 chars, must equal fileId)
+//      - name: string (required, 1-180 chars) - original attachment filename
+//      - mimeType: string (required, 1-80 chars) - MIME type (e.g., application/pdf, image/jpeg)
+//      - sizeBytes: int (required, 0..5000000) - attachment byte size
+//      - chunkCount: int (required, 1..6) - total number of base64 chunks (1 = inline only)
+//      - data: string (required, <= 900000 UTF-8 bytes) - base64 of file or chunk 0
+//      - updatedAt: int (required, > 0) - positive epoch milliseconds
+//      - updatedBy: string (required, 1-80 chars) - originating device identifier
+//
+// 5. Collection: users/{userId}/kosh_files/{fileId}/chunks
+//    Document ID: {chunkIndex} — single digit 1..5 (^[1-5]$)
+//    Fields (all required, no extraneous fields allowed):
+//      - index: int (required, immutable, 1..5, must match chunkIndex) - overflow chunk index
+//      - data: string (required, <= 900000 UTF-8 bytes) - base64 of chunk
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -96,6 +114,16 @@ service cloud.firestore {
     // Validate monthKey document ID (YYYY-MM with valid month 01-12)
     function isValidMonthKey(monthKey) {
       return monthKey is string && monthKey.matches('^[0-9]{4}-(0[1-9]|1[0-2])$');
+    }
+
+    // Validate fileId document ID (4-120 safe identifier characters)
+    function isValidFileId(fileId) {
+      return fileId is string && fileId.matches('^[A-Za-z0-9._-]{4,120}$');
+    }
+
+    // Validate chunkIndex document ID (overflow chunk index 1-5)
+    function isValidChunkIndex(chunkIndex) {
+      return chunkIndex is string && chunkIndex.matches('^[1-5]$');
     }
 
     // ===============================================================
@@ -162,6 +190,50 @@ service cloud.firestore {
              validPayloadBytes(data.payload, 900000);
     }
 
+    function isValidKoshFile(data, fileId) {
+      let allowedFields = [
+        'fileId',
+        'name',
+        'mimeType',
+        'sizeBytes',
+        'chunkCount',
+        'data',
+        'updatedAt',
+        'updatedBy'
+      ];
+      return isValidFileId(fileId) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data.fileId, 4, 120) &&
+             data.fileId == fileId &&
+             validStringLength(data.name, 1, 180) &&
+             validStringLength(data.mimeType, 1, 80) &&
+             data.sizeBytes is int &&
+             data.sizeBytes >= 0 &&
+             data.sizeBytes <= 5000000 &&
+             data.chunkCount is int &&
+             data.chunkCount >= 1 &&
+             data.chunkCount <= 6 &&
+             validPayloadBytes(data.data, 900000) &&
+             isPositiveInt(data.updatedAt) &&
+             validStringLength(data.updatedBy, 1, 80);
+    }
+
+    function isValidFileChunk(data, chunkIndex) {
+      let allowedFields = [
+        'index',
+        'data'
+      ];
+      return isValidChunkIndex(chunkIndex) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.index is int &&
+             data.index >= 1 &&
+             data.index <= 5 &&
+             string(data.index) == chunkIndex &&
+             validPayloadBytes(data.data, 900000);
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -203,6 +275,30 @@ service cloud.firestore {
       allow update: if isOwner(userId) &&
                        isValidVaultDoc(request.resource.data, vaultDoc);
       allow delete: if isOwner(userId) && vaultDoc == 'vault';
+    }
+
+    // Per-user lazy-loaded receipt/warranty attachments (PDFs and compressed images)
+    match /users/{userId}/kosh_files/{fileId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                       isValidKoshFile(request.resource.data, fileId);
+      allow update: if isOwner(userId) &&
+                       isValidKoshFile(request.resource.data, fileId) &&
+                       areImmutableFieldsUnchanged(['fileId']);
+      allow delete: if isOwner(userId);
+
+      // Overflow chunks (1..5) for attachments larger than a single Firestore document
+      match /chunks/{chunkIndex} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+                         isValidFileId(fileId) &&
+                         isValidFileChunk(request.resource.data, chunkIndex);
+        allow update: if isOwner(userId) &&
+                         isValidFileId(fileId) &&
+                         isValidFileChunk(request.resource.data, chunkIndex) &&
+                         areImmutableFieldsUnchanged(['index']);
+        allow delete: if isOwner(userId);
+      }
     }
   }
 }

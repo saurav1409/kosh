@@ -59,7 +59,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private val VIEWS = listOf("Timeline", "Category", "Calendar", "Account")
-private val FILTERS = listOf("All", "Spending", "Income", "Transfers", "Auto-captured")
+private val FILTERS = listOf("All", "Spending", "Income", "Transfers", "Auto-captured", "Warranties")
 
 /** One expandable row of the Category and Account views. */
 private class Bucket(
@@ -292,6 +292,7 @@ fun ActivityScreen(
                         2 -> it.type == TxnType.INCOME
                         3 -> it.type == TxnType.TRANSFER
                         4 -> it.source == Source.SMS || it.source == Source.NOTIFICATION
+                        5 -> !it.warranty.isNullOrBlank()
                         else -> true
                     }
                 }

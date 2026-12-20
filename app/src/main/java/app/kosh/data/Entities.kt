@@ -72,6 +72,8 @@ data class Txn(
     val tags: String? = null,
     /** File name of a picture kept as proof (a receipt, or a note of money lent or borrowed), in the app's proofs folder. */
     val photo: String? = null,
+    /** Optional JSON-encoded [WarrantyInfo] (expiry dates, serial number, PDF/image receipts) recorded on big purchases. */
+    val warranty: String? = null,
     /** For a refund (INCOME): the spending category this refund offsets so net spend stays accurate. */
     val refundFor: String? = null,
     /** Set when auto-posted by a [Recurring] rule, so bank alerts arriving ±3 days later still match it. */

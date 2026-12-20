@@ -529,4 +529,30 @@ class MainVM(app: Application) : AndroidViewModel(app) {
             notices.emit(Notice(msg))
         }
     }
+
+    /** Uploads newly attached receipt/warranty files and cleans up removed ones locally + in Firestore. */
+    fun syncTxnReceipts(saved: app.kosh.data.Txn, previous: app.kosh.data.Txn?) {
+        val nextFiles = app.kosh.data.WarrantyCodec.parse(saved.warranty)?.attachments.orEmpty()
+        val prevFiles = app.kosh.data.WarrantyCodec.parse(previous?.warranty)?.attachments.orEmpty()
+        val prevIds = prevFiles.map { it.id }.toSet()
+        val nextIds = nextFiles.map { it.id }.toSet()
+        val ctx = getApplication<Application>()
+        nextFiles.filter { it.id !in prevIds }.forEach { att ->
+            Proofs.file(ctx, att.id)?.let { file ->
+                koshApp.cloudSync.uploadReceiptFileAsync(att, file)
+            }
+        }
+        prevFiles.filter { it.id !in nextIds }.forEach { att ->
+            Proofs.file(ctx, att.id)?.delete()
+            koshApp.cloudSync.deleteReceiptFileAsync(att.id)
+        }
+    }
+
+    /** Ensures a receipt attachment is cached locally, lazy-downloading from Firestore if uploaded from Web. */
+    suspend fun ensureReceiptLocal(fileId: String): Result<java.io.File> {
+        val ctx = getApplication<Application>()
+        Proofs.file(ctx, fileId)?.let { return Result.success(it) }
+        val target = Proofs.targetFile(ctx, fileId)
+        return koshApp.cloudSync.downloadReceiptFile(fileId, target)
+    }
 }
