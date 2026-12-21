@@ -118,6 +118,8 @@ object Notifier {
                     .setSmallIcon(R.drawable.ic_stat)
                     .setContentTitle(title)
                     .setContentText(r.detail)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(r.detail))
+                    .setPriority(if (r.urgent) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
                     .setContentIntent(openApp(context))
                     .setAutoCancel(true)
                     .build(),

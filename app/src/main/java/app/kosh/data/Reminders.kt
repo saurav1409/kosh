@@ -16,6 +16,18 @@ data class Reminder(
     val daysLeft: Int,
     /** Whether a phone notification is due for it today (as opposed to just listing it in the app). */
     val notify: Boolean,
+    /** High-priority warning (e.g. insufficient account balance or card limit for an upcoming debit). */
+    val urgent: Boolean = false,
+)
+
+/** Details when a linked account or credit card does not have enough balance/limit for upcoming recurring debits. */
+data class PaymentShortfall(
+    val account: Account,
+    val isCreditCard: Boolean,
+    val available: Double,
+    val totalNeeded: Double,
+    val shortBy: Double,
+    val combinedCount: Int,
 )
 
 object Reminders {
@@ -25,6 +37,51 @@ object Reminders {
     fun nextOn(day: Int, today: LocalDate): LocalDate {
         val thisMonth = dayIn(YearMonth.from(today), day)
         return if (thisMonth >= today) thisMonth else dayIn(YearMonth.from(today).plusMonths(1), day)
+    }
+
+    /**
+     * Checks whether [r]'s linked debit account or credit card has enough balance / available limit
+     * to cover [r] (plus any other active outgoing recurring payments due from that same account on or before [dueDate]).
+     * Returns null when funds/limit are sufficient, when no account is linked, or when a credit card has no limit set.
+     */
+    fun recurringShortfall(
+        data: AppData,
+        r: Recurring,
+        dueDate: LocalDate,
+        today: LocalDate = LocalDate.now(),
+    ): PaymentShortfall? {
+        if (r.type == TxnType.INCOME) return null
+        val accId = r.accountId ?: return null
+        val acc = data.accountMap[accId] ?: return null
+        val isCard = acc.type == AccountType.CREDIT_CARD
+        val available = if (isCard) {
+            val limit = acc.creditLimit?.takeIf { it > 0 } ?: return null
+            val owed = (-data.balance(acc)).coerceAtLeast(0.0)
+            (limit - owed).coerceAtLeast(0.0)
+        } else {
+            data.balance(acc)
+        }
+        val stacked = data.recurring.filter { other ->
+            !other.paused &&
+                other.type != TxnType.INCOME &&
+                other.accountId == accId &&
+                !RecurringSchedule.nextDue(other, today).isAfter(dueDate)
+        }
+        val totalNeeded = if (stacked.any { it.id == r.id }) {
+            stacked.sumOf { it.amount }
+        } else {
+            stacked.sumOf { it.amount } + r.amount
+        }
+        if (available + 0.01 >= totalNeeded) return null
+        val safeAvail = available.coerceAtLeast(0.0)
+        return PaymentShortfall(
+            account = acc,
+            isCreditCard = isCard,
+            available = safeAvail,
+            totalNeeded = totalNeeded,
+            shortBy = (totalNeeded - safeAvail).coerceAtLeast(0.0),
+            combinedCount = maxOf(1, stacked.size),
+        )
     }
 
     /** Dated things coming up in the next [withinDays] days, soonest first. */
@@ -73,10 +130,48 @@ object Reminders {
             val date = RecurringSchedule.nextDue(r, today)
             val left = days(date)
             val name = r.note.ifBlank { r.category }
-            out += Reminder(
-                "recurring:${r.id}:$date", "🔁", name,
-                "${money(r.amount)} ${if (r.type == TxnType.INCOME) "expected" else "repeats ${r.cadence.label.lowercase()}"}", date, left, notify = false,
-            )
+            val isOutgoing = r.type == TxnType.EXPENSE || (r.type == TxnType.TRANSFER && r.accountId != null)
+            val shortfall = if (isOutgoing) recurringShortfall(data, r, date, today) else null
+            if (shortfall != null) {
+                val kindWord = if (shortfall.isCreditCard) "limit" else "balance"
+                val detail = buildString {
+                    append("${money(r.amount)} due · only ${money(shortfall.available)} $kindWord left (short by ${money(shortfall.shortBy)})")
+                    if (shortfall.combinedCount > 1) {
+                        append(" across ${shortfall.combinedCount} payments")
+                    }
+                }
+                out += Reminder(
+                    key = "recurring:${r.id}:$date:low",
+                    emoji = "⚠️",
+                    title = "Low $kindWord in ${shortfall.account.name} for $name",
+                    detail = detail,
+                    date = date,
+                    daysLeft = left,
+                    notify = left == 1 || left == 0,
+                    urgent = true,
+                )
+            } else if (isOutgoing) {
+                val accName = r.accountId?.let { data.accountMap[it]?.name }
+                val detail = listOfNotNull(
+                    money(r.amount),
+                    accName?.let { "from $it" },
+                    r.cadence.label.lowercase(),
+                ).joinToString(" · ")
+                out += Reminder(
+                    key = "recurring:${r.id}:$date",
+                    emoji = "🔁",
+                    title = "$name due",
+                    detail = detail,
+                    date = date,
+                    daysLeft = left,
+                    notify = left == 1,
+                )
+            } else {
+                out += Reminder(
+                    "recurring:${r.id}:$date", "🔁", name,
+                    "${money(r.amount)} expected", date, left, notify = false,
+                )
+            }
         }
         for (t in data.txns) {
             val w = t.warrantyInfo() ?: continue

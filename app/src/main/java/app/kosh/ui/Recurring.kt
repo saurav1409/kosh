@@ -15,10 +15,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.kosh.data.AccountType
 import app.kosh.data.AppData
 import app.kosh.data.Cadence
 import app.kosh.data.Recurring
 import app.kosh.data.RecurringSchedule
+import app.kosh.data.Reminders
 import app.kosh.data.Repo
 import app.kosh.data.TxnType
 import java.time.DayOfWeek
@@ -58,7 +60,7 @@ fun RecurringScreen(data: AppData, onBack: () -> Unit, run: (suspend Repo.() -> 
         ) {
             item {
                 Text(
-                    "Kosh adds each of these automatically on schedule. If your bank's alert arrives within ±3 days, it is matched rather than counted twice.",
+                    "Kosh adds each payment on schedule, notifies you 1 day before, and warns you if the linked account or card doesn't have enough balance or credit limit.",
                     color = K.dim, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
                 )
             }
@@ -66,6 +68,11 @@ fun RecurringScreen(data: AppData, onBack: () -> Unit, run: (suspend Repo.() -> 
                 Panel { EmptyNote("Nothing repeats yet. Tap + New, or tick \"Repeat every month\" when adding a transaction.") }
             }
             items(data.recurring, key = { it.id }) { r ->
+                val today = remember { LocalDate.now() }
+                val shortfall = remember(data, r, today) {
+                    if (r.paused || r.type == TxnType.INCOME) null
+                    else Reminders.recurringShortfall(data, r, RecurringSchedule.nextDue(r, today), today)
+                }
                 Panel(
                     modifier = Modifier.alpha(if (r.paused) 0.55f else 1f),
                     onClick = { editing = r },
@@ -84,6 +91,17 @@ fun RecurringScreen(data: AppData, onBack: () -> Unit, run: (suspend Repo.() -> 
                                 ).joinToString(" · "),
                                 color = if (r.paused) K.warn else K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
+                            if (shortfall != null) {
+                                val kindWord = if (shortfall.isCreditCard) "limit" else "balance"
+                                Text(
+                                    "⚠️ Low $kindWord in ${shortfall.account.name} · short by ${moneyUi(shortfall.shortBy)}",
+                                    color = K.neg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Text(
                             (if (r.type == TxnType.INCOME) "+" else if (r.type == TxnType.EXPENSE) "−" else "") + moneyUi(r.amount),
@@ -126,7 +144,7 @@ private fun RecurringSheet(r: Recurring?, data: AppData, close: () -> Unit, run:
                 val saved = if (r != null) r.copy(
                     amount = amount.toDouble(), note = note.trim(), dayOfMonth = dayNumber!!,
                     cadence = cadence, paused = paused,
-                    type = if (transfer) r.type else type, category = chosen!!, accountId = if (transfer) r.accountId else accountId,
+                    type = if (transfer) r.type else type, category = chosen!!, accountId = accountId,
                 ) else Recurring(
                     amount = amount.toDouble(), type = type, accountId = accountId, category = chosen!!, note = note.trim(),
                     dayOfMonth = dayNumber!!, cadence = cadence, paused = paused,
@@ -169,11 +187,26 @@ private fun RecurringSheet(r: Recurring?, data: AppData, close: () -> Unit, run:
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 options.forEach { c -> Chip("${c.emoji} ${c.name}", chosen == c.name, { category = c.name }) }
             }
-            if (data.accounts.isNotEmpty()) {
-                Label("Account")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    data.accounts.forEach { a -> Chip(a.name, accountId == a.id, { accountId = if (accountId == a.id) null else a.id }) }
+        }
+        if (data.accounts.isNotEmpty()) {
+            Label(if (type == TxnType.INCOME) "Credit to account" else "Debit from account / card")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                data.accounts.forEach { a -> Chip(a.name, accountId == a.id, { accountId = if (accountId == a.id) null else a.id }) }
+            }
+            val pickedAcc = accountId?.let { data.accountMap[it] }
+            if (pickedAcc != null && type != TxnType.INCOME) {
+                val hint = if (pickedAcc.type == AccountType.CREDIT_CARD) {
+                    val limit = pickedAcc.creditLimit?.takeIf { it > 0 }
+                    if (limit != null) {
+                        val avail = (limit - (-data.balance(pickedAcc)).coerceAtLeast(0.0)).coerceAtLeast(0.0)
+                        "Available credit limit: ${moneyUi(avail)} · Kosh will warn you 1 day before if limit is short."
+                    } else {
+                        "Set a credit limit on ${pickedAcc.name} to enable low-limit warnings."
+                    }
+                } else {
+                    "Current balance: ${moneyUi(data.balance(pickedAcc))} · Kosh will warn you 1 day before if balance is short."
                 }
+                Text(hint, color = K.dim, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

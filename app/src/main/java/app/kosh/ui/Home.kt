@@ -211,8 +211,14 @@ fun HomeScreen(
                         Text(r.emoji)
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(r.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(r.detail, color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                r.title,
+                                color = if (r.urgent) K.neg else K.text,
+                                fontWeight = if (r.urgent) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(r.detail, color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                         Spacer(Modifier.width(8.dp))
                         Text(
