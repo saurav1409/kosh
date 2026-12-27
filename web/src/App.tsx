@@ -1121,10 +1121,22 @@ function WorkspaceView({
                       .join(' · ')}
                   </div>
                 </div>
-                <div className={`tnum ${bal < 0 ? 'neg' : ''}`} style={{ fontWeight: 600 }}>
+                <div className={`tnum ${bal < 0 ? 'neg' : ''}`} style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
                   {formatMoney(bal, cur, hidden)}
                 </div>
                 <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: '4px 10px', fontSize: 12, flexShrink: 0 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenStatement(a.id);
+                  }}
+                >
+                  Statement
+                </button>
+                <button
+                  type="button"
                   className="btn btn-ghost"
                   style={{ padding: 6, flexShrink: 0 }}
                   title={`Edit ${a.name}`}

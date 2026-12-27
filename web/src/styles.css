@@ -1070,3 +1070,35 @@ h1, h2, h3 {
   gap: 10px;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
 }
+
+/* Print / Save PDF Bank Statement */
+@media print {
+  .sidebar,
+  .no-print {
+    display: none !important;
+  }
+  .layout {
+    display: block !important;
+  }
+  .main {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+  html, body, #root {
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+  .panel, .hero-panel {
+    background: #ffffff !important;
+    border: 1px solid #d2d2d7 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+  }
+  .dim {
+    color: #555555 !important;
+  }
+  .table th, .table td {
+    border-bottom: 1px solid #e5e5ea !important;
+    color: #111111 !important;
+  }
+}

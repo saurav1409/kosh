@@ -49,8 +49,8 @@ class Repo(internal val db: KoshDb, val proofDir: File? = null) {
                 if (p.type == TxnType.INCOME) leg.copy(type = TxnType.TRANSFER, toAccountId = known.id, category = Special.TRANSFER, altText = raw)
                 else leg.copy(type = TxnType.TRANSFER, accountId = known.id, toAccountId = leg.accountId, category = Special.TRANSFER, altText = raw)
             )
-            if (latest && p.balance != null && known.type != AccountType.CREDIT_CARD) {
-                dao.put(known.copy(openingBalance = p.balance - dao.movement(known.id)))
+            if (latest && p.balance != null) {
+                calibrateBalance(known, p.balance, ts, around)
             }
             return@withTransaction false
         }
@@ -64,8 +64,8 @@ class Repo(internal val db: KoshDb, val proofDir: File? = null) {
                 if (p.cardPayment) billPair.copy(toAccountId = known.id, altText = raw, refNo = billPair.refNo ?: p.refNo)
                 else billPair.copy(accountId = known.id, amount = p.amount, altText = raw, refNo = billPair.refNo ?: p.refNo)
             )
-            if (latest && p.balance != null && known.type != AccountType.CREDIT_CARD) {
-                dao.put(known.copy(openingBalance = p.balance - dao.movement(known.id)))
+            if (latest && p.balance != null) {
+                calibrateBalance(known, p.balance, ts, around)
             }
             return@withTransaction false
         }
@@ -119,12 +119,26 @@ class Repo(internal val db: KoshDb, val proofDir: File? = null) {
         }
         dao.put(txn)
 
-        // If the bank told us the balance after this (most recent) transaction, trust it.
-        if (account != null && wasLatest && p.balance != null && account.type != AccountType.CREDIT_CARD) {
-            dao.put(account.copy(openingBalance = p.balance - dao.movement(account.id)))
+        // If the bank told us the balance after this (most recent) transaction, trust it unless a recent
+        // manual entry (e.g. an FD redemption) on the same day would be silently overwritten.
+        if (account != null && wasLatest && p.balance != null) {
+            calibrateBalance(account, p.balance, ts, around)
         }
         true
     } }
+
+    private suspend fun calibrateBalance(account: Account, reportedBalance: Double, ts: Long, around: List<Txn>) {
+        if (account.type == AccountType.CREDIT_CARD) return
+        val dayMs = 24 * 3_600_000L
+        val hasRecentManual = around.any { t ->
+            t.source == Source.MANUAL &&
+                t.rawText == null &&
+                (t.accountId == account.id || t.toAccountId == account.id) &&
+                kotlin.math.abs(t.timestamp - ts) <= dayMs
+        }
+        if (hasRecentManual) return
+        dao.put(account.copy(openingBalance = reportedBalance - dao.movement(account.id)))
+    }
 
     private suspend fun findAccount(last4: String): Account? = dao.accountsNow().firstOrNull { a ->
         val l = a.last4
