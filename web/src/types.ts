@@ -185,6 +185,16 @@ export function shiftMonth(monthKey: string, delta: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+export interface RedeemedHolding {
+  holding: Holding;
+  principal: number;
+  redeemedAmount: number;
+  gain: number;
+  redeemedAt: number;
+  creditedAccounts: string[];
+  transactions: Txn[];
+}
+
 export function deriveWorkspace(ws: WorkspaceState) {
   const allTxns = Object.values(ws.txnsByMonth)
     .flat()
@@ -269,11 +279,64 @@ export function deriveWorkspace(ws: WorkspaceState) {
   const accountMap = new Map<number, Account>();
   for (const a of ws.meta.accounts) accountMap.set(a.id, a);
 
+  const holdingTxns = new Map<number, Txn[]>();
+  for (const t of allTxns) {
+    if (t.type !== 'TRANSFER' || t.holdingId == null) continue;
+    const list = holdingTxns.get(t.holdingId);
+    if (list) list.push(t);
+    else holdingTxns.set(t.holdingId, [t]);
+  }
+
+  const storedById = new Map<number, Holding>();
+  for (const h of ws.meta.holdings) storedById.set(h.id, h);
+
+  const isRedeemed = (h: Holding) =>
+    !HOLDING_KINDS[h.kind]?.liability &&
+    h.currentValue <= 0.005 &&
+    (holdingTxns.get(h.id) || []).some((t) => t.category === 'Investment Redemption');
+
+  const activeInvestments = holdings.filter((h) => !HOLDING_KINDS[h.kind]?.liability && !isRedeemed(h));
+
+  const redeemedInvestments: RedeemedHolding[] = holdings
+    .filter(isRedeemed)
+    .map((h) => {
+      const linked = holdingTxns.get(h.id) || [];
+      const redemptions = linked.filter((t) => t.category === 'Investment Redemption');
+      const addedIn = linked
+        .filter((t) => t.category !== 'Investment Redemption')
+        .reduce((s, t) => s + t.amount, 0);
+      const baseInvested = storedById.get(h.id)?.invested || 0;
+      const principal = Math.max(0, baseInvested + addedIn);
+      const redeemedAmount = redemptions.reduce((s, t) => s + t.amount, 0);
+      const gain = principal > 0 ? redeemedAmount - principal : 0;
+      const redeemedAt = redemptions.reduce((m, t) => Math.max(m, t.timestamp), 0);
+      const creditedAccounts = [
+        ...new Set(
+          redemptions
+            .map((t) => (t.toAccountId != null ? accountMap.get(t.toAccountId)?.name : null))
+            .filter((x): x is string => Boolean(x)),
+        ),
+      ];
+      return {
+        holding: h,
+        principal,
+        redeemedAmount,
+        gain,
+        redeemedAt,
+        creditedAccounts,
+        transactions: linked,
+      };
+    })
+    .sort((a, b) => b.redeemedAt - a.redeemedAt);
+
   return {
     allTxns,
     balances,
     holdings,
     holdingDeltas,
+    holdingTxns,
+    activeInvestments,
+    redeemedInvestments,
     people,
     assets,
     liabilities,

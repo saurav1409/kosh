@@ -154,6 +154,44 @@ data class AppData(
         }.sortedByDescending { it.currentValue }
     }
 
+    /** All linked transfer transactions (invest / redeem / EMI) for a holding, newest first. */
+    fun holdingTxns(holdingId: Long): List<Txn> =
+        txns.filter { it.type == TxnType.TRANSFER && it.holdingId == holdingId }
+
+    /** True when a non-loan holding has been fully redeemed (value dropped to ~0 via redemption transfer). */
+    fun isRedeemed(h: Holding): Boolean =
+        !h.kind.liability && h.currentValue <= 0.005 && holdingTxns(h.id).any { it.category == Special.REDEEM }
+
+    /** Active (unredeemed) investments shown in Wealth and Investments lists. */
+    val activeInvestments: List<Holding> by lazy {
+        holdings.filter { !it.kind.liability && !isRedeemed(it) }
+    }
+
+    /** Closed/redeemed investments (FDs, MFs, etc.) with payout, principal, gain, and credited accounts. */
+    val redeemedInvestments: List<RedeemedHolding> by lazy {
+        val storedById = storedHoldings.associateBy { it.id }
+        holdings.filter { isRedeemed(it) }.map { h ->
+            val linked = holdingTxns(h.id)
+            val redemptions = linked.filter { it.category == Special.REDEEM }
+            val addedIn = linked.filter { it.category != Special.REDEEM }.sumOf { it.amount }
+            val baseInvested = storedById[h.id]?.invested ?: 0.0
+            val principal = (baseInvested + addedIn).coerceAtLeast(0.0)
+            val redeemedAmount = redemptions.sumOf { it.amount }
+            val gain = if (principal > 0) redeemedAmount - principal else 0.0
+            val redeemedAt = redemptions.maxOfOrNull { it.timestamp } ?: 0L
+            val credited = redemptions.mapNotNull { it.toAccountId?.let { id -> accountMap[id]?.name } }.distinct()
+            RedeemedHolding(
+                holding = h,
+                principal = principal,
+                redeemedAmount = redeemedAmount,
+                gain = gain,
+                redeemedAt = redeemedAt,
+                creditedAccounts = credited,
+                transactions = linked,
+            )
+        }.sortedByDescending { it.redeemedAt }
+    }
+
     // ------------------------------------------------------------------ net worth
 
     val assets: Double by lazy {
@@ -249,3 +287,14 @@ data class AppData(
         return m.entries.filter { it.value > 0.004 }.map { it.key to it.value }.sortedByDescending { it.second }
     }
 }
+
+/** Summary of a fully redeemed investment (e.g. matured FD) for redemption history views. */
+data class RedeemedHolding(
+    val holding: Holding,
+    val principal: Double,
+    val redeemedAmount: Double,
+    val gain: Double,
+    val redeemedAt: Long,
+    val creditedAccounts: List<String>,
+    val transactions: List<Txn>,
+)

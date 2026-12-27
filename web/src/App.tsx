@@ -842,6 +842,7 @@ function WorkspaceView({
   const derived = useMemo(() => deriveWorkspace(ws), [ws]);
   const currentMonthKey = monthKeyOf(Date.now());
 
+  const [invTab, setInvTab] = useState<'active' | 'redeemed'>('active');
   const [invKindFilter, setInvKindFilter] = useState<'ALL' | HoldingKind>('ALL');
   const [quickEdit, setQuickEdit] = useState(false);
   const [invDrafts, setInvDrafts] = useState<Record<number, Holding>>({});
@@ -860,10 +861,8 @@ function WorkspaceView({
     });
   };
 
-  const allInvestments = useMemo(
-    () => derived.holdings.filter((h) => !HOLDING_KINDS[h.kind]?.liability),
-    [derived.holdings],
-  );
+  const allInvestments = derived.activeInvestments;
+  const redeemedInvestments = derived.redeemedInvestments;
 
   const invKindsPresent = useMemo(() => {
     const counts = new Map<HoldingKind, number>();
@@ -1177,15 +1176,37 @@ function WorkspaceView({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 12, flexWrap: 'wrap' }}>
           <div>
             <div className="label">
-              Investments ({investments.length}
-              {invKindFilter !== 'ALL' ? ` of ${allInvestments.length}` : ''})
+              {invTab === 'active'
+                ? `Investments (${investments.length}${invKindFilter !== 'ALL' ? ` of ${allInvestments.length}` : ''})`
+                : `Redeemed history (${redeemedInvestments.length})`}
             </div>
             <div className="tnum" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
-              {formatMoney(investments.reduce((s, h) => s + h.currentValue, 0), cur, hidden)}
+              {invTab === 'active'
+                ? formatMoney(investments.reduce((s, h) => s + h.currentValue, 0), cur, hidden)
+                : formatMoney(redeemedInvestments.reduce((s, r) => s + r.redeemedAmount, 0), cur, hidden)}
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {quickEdit ? (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`chip ${invTab === 'active' ? 'active' : ''}`}
+                onClick={() => setInvTab('active')}
+              >
+                Active ({allInvestments.length})
+              </button>
+              <button
+                type="button"
+                className={`chip ${invTab === 'redeemed' ? 'active' : ''}`}
+                onClick={() => {
+                  setInvTab('redeemed');
+                  setQuickEdit(false);
+                }}
+              >
+                Redeemed ({redeemedInvestments.length})
+              </button>
+            </div>
+            {invTab === 'active' && (quickEdit ? (
               <>
                 <button
                   className="btn btn-ghost"
@@ -1237,10 +1258,71 @@ function WorkspaceView({
                   <Plus size={15} /> Add investment
                 </button>
               </>
-            )}
+            ))}
           </div>
         </div>
 
+        {invTab === 'redeemed' ? (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Type</th>
+                  <th>Institution</th>
+                  <th>Reference</th>
+                  <th style={{ textAlign: 'right' }}>Principal</th>
+                  <th style={{ textAlign: 'right' }}>Redeemed</th>
+                  <th style={{ textAlign: 'right' }}>Interest / Gain</th>
+                  <th>Credited Account</th>
+                  <th>Redeemed On</th>
+                </tr>
+              </thead>
+              <tbody>
+                {redeemedInvestments.map((r) => {
+                  const h = r.holding;
+                  const redeemedDate = r.redeemedAt
+                    ? new Date(r.redeemedAt).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })
+                    : '—';
+                  return (
+                    <tr key={h.id} className="clickable" onClick={() => onEditHolding(h)}>
+                      <td style={{ fontWeight: 600 }}>{h.name}</td>
+                      <td>
+                        {HOLDING_KINDS[h.kind]?.emoji} {HOLDING_KINDS[h.kind]?.label}
+                      </td>
+                      <td className="dim">{h.institution || '—'}</td>
+                      <td className="dim tnum">{h.reference || '—'}</td>
+                      <td className="tnum" style={{ textAlign: 'right' }}>
+                        {r.principal > 0 ? formatMoney(r.principal, cur, hidden) : '—'}
+                      </td>
+                      <td className="tnum" style={{ textAlign: 'right', fontWeight: 600 }}>
+                        {formatMoney(r.redeemedAmount, cur, hidden)}
+                      </td>
+                      <td
+                        className={`tnum ${r.gain > 0.5 ? 'pos' : r.gain < -0.5 ? 'neg' : 'dim'}`}
+                        style={{ textAlign: 'right', fontWeight: 600 }}
+                      >
+                        {r.principal > 0 && Math.abs(r.gain) >= 0.5
+                          ? `${r.gain >= 0 ? '+' : '−'}${formatMoney(Math.abs(r.gain), cur, hidden)}`
+                          : '—'}
+                      </td>
+                      <td className="dim">{r.creditedAccounts.join(', ') || '—'}</td>
+                      <td className="dim">{redeemedDate}</td>
+                    </tr>
+                  );
+                })}
+                {redeemedInvestments.length === 0 && (
+                  <tr>
+                    <td colSpan={9} className="dim">
+                      No redeemed FDs or investments yet. When you redeem an investment to an account, its history appears here.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+        <>
         {invKindsPresent.length > 1 && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
             <button
@@ -1406,6 +1488,8 @@ function WorkspaceView({
             </tbody>
           </table>
         </div>
+        </>
+        )}
       </div>
     </div>
   );
@@ -2548,6 +2632,62 @@ function HoldingModal({
           </div>
           <input className="input" placeholder="Any extra details or holder name" value={note} onChange={(e) => setNote(e.target.value)} />
         </div>
+
+        {initial && (() => {
+          const derived = deriveWorkspace(ws);
+          const linkedTxns = derived.holdingTxns.get(initial.id) || [];
+          if (linkedTxns.length === 0) return null;
+          return (
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Linked activity ({linkedTxns.length})
+              </div>
+              <div
+                style={{
+                  background: 'var(--surface-hi)',
+                  borderRadius: 12,
+                  padding: '6px 12px',
+                  border: '1px solid var(--line)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                {linkedTxns.map((t, i) => {
+                  const isRedeem = t.category === 'Investment Redemption';
+                  const accName =
+                    (isRedeem ? t.toAccountId : t.accountId) != null
+                      ? derived.accountMap.get(Number(isRedeem ? t.toAccountId : t.accountId))?.name
+                      : null;
+                  const dt = new Date(t.timestamp).toLocaleDateString('en-US', {
+                    day: 'numeric',
+                    month: 'short',
+                    year: 'numeric',
+                  });
+                  return (
+                    <React.Fragment key={`${t.id}-${t.timestamp}`}>
+                      {i > 0 && <div className="divider" />}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 0', gap: 10 }}>
+                        <div>
+                          <div style={{ fontSize: 13, fontWeight: 500 }}>
+                            {isRedeem
+                              ? `Redeemed${accName ? ` → ${accName}` : ''}`
+                              : `Invested${accName ? ` from ${accName}` : ''}`}
+                          </div>
+                          <div className="dim" style={{ fontSize: 11 }}>{dt}</div>
+                        </div>
+                        <div className={`tnum ${isRedeem ? 'pos' : ''}`} style={{ fontSize: 13, fontWeight: 600 }}>
+                          {isRedeem ? '−' : '+'}
+                          {formatMoney(t.amount, ws.currency, false)}
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
 
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6, flexWrap: 'wrap' }}>
           {initial && (

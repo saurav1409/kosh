@@ -44,7 +44,10 @@ import app.kosh.data.AppData
 import app.kosh.data.Holding
 import app.kosh.data.HoldingKind
 import app.kosh.data.HoldingMath
+import app.kosh.data.RedeemedHolding
 import app.kosh.data.Repo
+import app.kosh.data.Special
+import app.kosh.data.date
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -86,7 +89,7 @@ fun InvestmentsScreen(
     onExportExcel: () -> Unit = {},
     onImportExcel: () -> Unit = {},
 ) {
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     val scope = rememberCoroutineScope()
     var sort by remember { mutableIntStateOf(0) }
     var open by remember { mutableStateOf<HoldingKind?>(null) }
@@ -94,7 +97,8 @@ fun InvestmentsScreen(
     var adding by remember { mutableStateOf(false) }
     var showExcel by remember { mutableStateOf(false) }
 
-    val list = data.holdings.filter { !it.kind.liability }
+    val list = data.activeInvestments
+    val redeemed = data.redeemedInvestments
     val value = list.sumOf { it.currentValue }
     val invested = list.sumOf { it.invested }
     val gain = list.sumOf { if (it.invested > 0) it.gain() else 0.0 }
@@ -141,11 +145,12 @@ fun InvestmentsScreen(
             }
         }
         Spacer(Modifier.height(10.dp))
-        if (list.isEmpty()) {
+        if (list.isEmpty() && redeemed.isEmpty()) {
             Box(hPad) { EmptyNote("Add fixed deposits, stocks, mutual funds, gold, EPF, property — anything you own.") }
         } else {
+            val redeemedTabLabel = if (redeemed.isNotEmpty()) "Redeemed (${redeemed.size})" else "Redeemed"
             Box(hPad) {
-                Segments(listOf("By type", "By instrument"), pagerState.currentPage, pagerState) { target ->
+                Segments(listOf("By type", "All", redeemedTabLabel), pagerState.currentPage, pagerState) { target ->
                     scope.launch { pagerState.animateScrollToPage(target) }
                 }
             }
@@ -161,6 +166,7 @@ fun InvestmentsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (page == 0) {
+                if (list.isEmpty()) item { Box(hPad) { EmptyNote("No active investments. Redeemed holdings are in the Redeemed tab.") } }
                 val groups = list.groupBy { it.kind }.toList().sortedByDescending { (_, l) -> l.sumOf { it.currentValue } }
                 itemsIndexed(groups, key = { _, g -> g.first.name }) { idx, (kind, members) ->
                     val total = members.sumOf { it.currentValue }
@@ -218,7 +224,10 @@ fun InvestmentsScreen(
                         }
                     }
                 }
-            } else {
+            } else if (page == 1) {
+                if (list.isEmpty()) {
+                    item { Box(hPad) { EmptyNote("No active investments. Redeemed holdings are in the Redeemed tab.") } }
+                } else {
                 item {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -250,12 +259,25 @@ fun InvestmentsScreen(
                         }
                     }
                 }
+                }
+            } else {
+                if (redeemed.isEmpty()) {
+                    item {
+                        Box(hPad) {
+                            EmptyNote("No redeemed FDs or investments yet. When you redeem a holding to an account, its history appears here.")
+                        }
+                    }
+                } else {
+                    items(redeemed, key = { "r" + it.holding.id }) { r ->
+                        RedeemedRow(r, hPad) { editing = r.holding }
+                    }
+                }
             }
                 }
             }
         }
     }
-    if (adding || editing != null) HoldingSheet(editing, loan = false, { adding = false; editing = null }, run, linked = editing?.let { data.holdingDelta(it.id) } ?: 0.0)
+    if (adding || editing != null) HoldingSheet(editing, loan = false, { adding = false; editing = null }, run, linked = editing?.let { data.holdingDelta(it.id) } ?: 0.0, data = data)
     if (showExcel) {
         Sheet("Investments spreadsheet", { showExcel = false }) {
             Text(
@@ -418,7 +440,61 @@ private fun specFor(kind: HoldingKind): Spec = when (kind) {
 }
 
 @Composable
-internal fun HoldingSheet(h: Holding?, loan: Boolean, close: () -> Unit, run: (suspend Repo.() -> Unit) -> Unit, linked: Double = 0.0) {
+private fun RedeemedRow(r: RedeemedHolding, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val h = r.holding
+    val redeemedDate = if (r.redeemedAt > 0L) {
+        java.time.Instant.ofEpochMilli(r.redeemedAt).atZone(ZoneId.systemDefault()).toLocalDate().format(dateFmt)
+    } else null
+    Panel(modifier, onClick = onClick, padding = 14.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            EmojiBadge(h.kind.emoji, 40.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(h.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val meta = listOfNotNull(
+                    h.institution,
+                    h.reference,
+                    redeemedDate?.let { "Redeemed $it" },
+                ).joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    Text(meta, color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (r.creditedAccounts.isNotEmpty()) {
+                    Text(
+                        "Credited to ${r.creditedAccounts.joinToString(", ")}",
+                        color = K.dim,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                Text(moneyUi(r.redeemedAmount), style = MaterialTheme.typography.bodyLarge.merge(MoneyStyle), fontWeight = FontWeight.SemiBold)
+                if (r.principal > 0 && abs(r.gain) >= 0.5) {
+                    Text(
+                        (if (r.gain >= 0) "+" else "−") + moneyUi(abs(r.gain)) + " gain",
+                        color = if (r.gain >= 0) K.pos else K.neg,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                } else if (r.principal > 0) {
+                    Text("Principal ${moneyUi(r.principal)}", color = K.dim, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HoldingSheet(
+    h: Holding?,
+    loan: Boolean,
+    close: () -> Unit,
+    run: (suspend Repo.() -> Unit) -> Unit,
+    linked: Double = 0.0,
+    data: AppData = AppData(),
+) {
     var name by remember { mutableStateOf(h?.name ?: "") }
     var kind by remember { mutableStateOf(h?.kind ?: if (loan) HoldingKind.LOAN else HoldingKind.FD) }
     var invested by remember { mutableStateOf(h?.invested?.editable() ?: "") }
@@ -482,6 +558,40 @@ internal fun HoldingSheet(h: Holding?, loan: Boolean, close: () -> Unit, run: (s
             }
         }
         Field("Note (optional)", note, { note = it })
+        val history = remember(h, data.txns) { h?.let { data.holdingTxns(it.id) }.orEmpty() }
+        if (history.isNotEmpty()) {
+            Label("Linked activity (${history.size})")
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(K.surfaceHi).padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                history.forEachIndexed { idx, t ->
+                    val isRedeem = t.category == Special.REDEEM
+                    val accName = (if (isRedeem) t.toAccountId else t.accountId)?.let { data.accountMap[it]?.name }
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (isRedeem) "Redeemed${accName?.let { " → $it" } ?: ""}"
+                                else "Invested${accName?.let { " from $it" } ?: ""}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                t.date().format(dateFmt),
+                                color = K.dim,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        Text(
+                            (if (isRedeem) "−" else "+") + moneyUi(t.amount),
+                            style = MaterialTheme.typography.bodyMedium.merge(MoneyStyle),
+                            color = if (isRedeem) K.pos else K.text,
+                        )
+                    }
+                    if (idx < history.lastIndex) Divider()
+                }
+            }
+        }
         PrimaryButton("Save", enabled = name.isNotBlank() && (value.toDoubleOrNull() != null || invested.toDoubleOrNull() != null), onClick = {
             val inv = invested.toDoubleOrNull() ?: 0.0
             val enteredVal = value.toDoubleOrNull() ?: inv

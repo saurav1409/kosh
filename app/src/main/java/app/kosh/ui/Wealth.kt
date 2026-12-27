@@ -52,7 +52,7 @@ fun WealthScreen(
 
     val banks = data.accounts.filter { it.type != AccountType.CREDIT_CARD }
     val cards = data.accounts.filter { it.type == AccountType.CREDIT_CARD }
-    val assets = data.holdings.filter { !it.kind.liability }
+    val assets = data.activeInvestments
     val loans = data.holdings.filter { it.kind.liability }
 
     LazyColumn(
@@ -245,7 +245,7 @@ fun WealthScreen(
 
     when (val e = editing) {
         is Editing.Acc -> AccountSheet(e.a, e.card, data, { editing = null }, run)
-        is Editing.Hold -> HoldingSheet(e.h, e.loan, { editing = null }, run, linked = e.h?.let { data.holdingDelta(it.id) } ?: 0.0)
+        is Editing.Hold -> HoldingSheet(e.h, e.loan, { editing = null }, run, linked = e.h?.let { data.holdingDelta(it.id) } ?: 0.0, data = data)
         is Editing.Per -> PersonSheet(e.p, e.p?.let { data.personDelta(it.id) } ?: 0.0, { editing = null }, run)
         null -> {}
     }
