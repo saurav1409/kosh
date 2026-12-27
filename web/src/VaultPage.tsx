@@ -70,7 +70,27 @@ export function VaultPage({
     warnings: string[];
   } | null>(null);
   const [dedupSelected, setDedupSelected] = useState<Set<string> | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [dedupBusy, setDedupBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const clipClearTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clipClearTimerRef.current != null) window.clearTimeout(clipClearTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!importPreview && !dedupSelected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (importPreview && !importBusy) setImportPreview(null);
+      if (dedupSelected && !dedupBusy) setDedupSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [importPreview, importBusy, dedupSelected, dedupBusy]);
 
   const dupGroups = useMemo(() => findVaultDuplicateGroups(items), [items]);
   const dupCount = useMemo(() => dupGroups.reduce((s, g) => s + g.removeCount, 0), [dupGroups]);
@@ -116,12 +136,26 @@ export function VaultPage({
     setRevealed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const copyField = async (key: string, label: string, value: string) => {
+  const copyField = async (key: string, label: string, value: string, isSecret = false) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
-      onToast(`Copied ${label}`);
+      onToast(isSecret ? `Copied ${label} (clears in 30s)` : `Copied ${label}`);
       setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
+      if (isSecret) {
+        if (clipClearTimerRef.current != null) window.clearTimeout(clipClearTimerRef.current);
+        clipClearTimerRef.current = window.setTimeout(() => {
+          clipClearTimerRef.current = null;
+          navigator.clipboard
+            .readText()
+            .then((cur) => {
+              if (cur === value) return navigator.clipboard.writeText('');
+            })
+            .catch(() => {
+              navigator.clipboard.writeText('').catch(() => {});
+            });
+        }, 30_000);
+      }
     } catch {
       onToast('Could not copy to clipboard');
     }
@@ -130,7 +164,11 @@ export function VaultPage({
   const handleToggleFavorite = async (item: VaultItem) => {
     const now = Date.now();
     const next = items.map((i) => (i.id === item.id ? { ...i, favorite: !i.favorite, updatedAt: now } : i));
-    await onSaveAll(next);
+    try {
+      await onSaveAll(next);
+    } catch (err) {
+      onToast(err instanceof Error ? `Failed to update: ${err.message}` : 'Failed to update favorite');
+    }
   };
 
   const handleSaveItem = async (saved: VaultItem) => {
@@ -144,9 +182,13 @@ export function VaultPage({
   const handleDeleteItem = async (item: VaultItem) => {
     if (!confirm(`Delete “${item.title}” from your Secure Vault? This will sync to your phone.`)) return;
     const next = items.filter((i) => i.id !== item.id);
-    await onSaveAll(next, `Deleted “${item.title}”`);
-    if (selectedId === item.id) setSelectedId(null);
-    setEditing(null);
+    try {
+      await onSaveAll(next, `Deleted “${item.title}”`);
+      if (selectedId === item.id) setSelectedId(null);
+      setEditing(null);
+    } catch (err) {
+      onToast(err instanceof Error ? `Delete failed: ${err.message}` : 'Failed to delete item');
+    }
   };
 
   const handleExportExcel = () => {
@@ -220,16 +262,23 @@ export function VaultPage({
   };
 
   const confirmImportPreview = async () => {
-    if (!importPreview) return;
-    const { merged, added, updated } = mergeVaultItems(items, importPreview.items);
-    const msg =
-      added > 0 && updated > 0
-        ? `Imported ${added} new and updated ${updated} vault items`
-        : added > 0
-        ? `Imported ${added} new vault ${added === 1 ? 'item' : 'items'}`
-        : `Updated ${updated} vault ${updated === 1 ? 'item' : 'items'}`;
-    setImportPreview(null);
-    await onSaveAll(merged, `${msg} & synced`);
+    if (!importPreview || importBusy) return;
+    setImportBusy(true);
+    try {
+      const { merged, added, updated } = mergeVaultItems(items, importPreview.items);
+      const msg =
+        added > 0 && updated > 0
+          ? `Imported ${added} new and updated ${updated} vault items`
+          : added > 0
+          ? `Imported ${added} new vault ${added === 1 ? 'item' : 'items'}`
+          : `Updated ${updated} vault ${updated === 1 ? 'item' : 'items'}`;
+      await onSaveAll(merged, `${msg} & synced`);
+      setImportPreview(null);
+    } catch (err) {
+      onToast(err instanceof Error ? `Import failed: ${err.message}` : 'Failed to save imported items');
+    } finally {
+      setImportBusy(false);
+    }
   };
 
   const openDedupModal = () => {
@@ -241,13 +290,23 @@ export function VaultPage({
   };
 
   const confirmDedup = async () => {
-    if (!dedupSelected) return;
+    if (!dedupSelected || dedupBusy) return;
     const chosen = dupGroups.filter((g) => dedupSelected.has(g.key));
     const removed = chosen.reduce((s, g) => s + g.removeCount, 0);
-    setDedupSelected(null);
-    if (removed === 0) return;
-    const next = applyVaultDedup(items, chosen);
-    await onSaveAll(next, `Removed ${removed} duplicate ${removed === 1 ? 'item' : 'items'} & synced`);
+    if (removed === 0) {
+      setDedupSelected(null);
+      return;
+    }
+    setDedupBusy(true);
+    try {
+      const next = applyVaultDedup(items, chosen);
+      await onSaveAll(next, `Removed ${removed} duplicate ${removed === 1 ? 'item' : 'items'} & synced`);
+      setDedupSelected(null);
+    } catch (err) {
+      onToast(err instanceof Error ? `Dedup failed: ${err.message}` : 'Failed to remove duplicates');
+    } finally {
+      setDedupBusy(false);
+    }
   };
 
   const defaultNewType: VaultItemType =
@@ -277,7 +336,7 @@ export function VaultPage({
           <button
             className="btn btn-ghost"
             onClick={openDedupModal}
-            style={dupCount > 0 ? { color: '#f5b971', borderColor: 'rgba(245, 185, 113, 0.45)' } : undefined}
+            style={dupCount > 0 ? { color: 'var(--warn)', borderColor: 'color-mix(in srgb, var(--warn) 45%, transparent)' } : undefined}
             title="Find and merge duplicate vault entries"
           >
             <Sparkles size={15} /> {dupCount > 0 ? `Remove duplicates (${dupCount})` : 'Remove duplicates'}
@@ -519,7 +578,7 @@ export function VaultPage({
             </div>
 
             {importPreview.warnings.length > 0 && (
-              <div style={{ fontSize: 12, color: '#f5b971', background: 'var(--surface-hi)', padding: 10, borderRadius: 12 }}>
+              <div style={{ fontSize: 12, color: 'var(--warn)', background: 'var(--surface-hi)', padding: 10, borderRadius: 12 }}>
                 {importPreview.warnings.slice(0, 4).map((w, i) => (
                   <div key={i}>• {w}</div>
                 ))}
@@ -532,11 +591,13 @@ export function VaultPage({
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" className="btn btn-ghost" onClick={() => setImportPreview(null)}>
+              <button type="button" className="btn btn-ghost" onClick={() => setImportPreview(null)} disabled={importBusy}>
                 Cancel
               </button>
-              <button type="button" className="btn btn-primary" onClick={confirmImportPreview}>
-                Import {importPreview.items.length} {importPreview.items.length === 1 ? 'item' : 'items'}
+              <button type="button" className="btn btn-primary" onClick={confirmImportPreview} disabled={importBusy}>
+                {importBusy
+                  ? 'Importing…'
+                  : `Import ${importPreview.items.length} ${importPreview.items.length === 1 ? 'item' : 'items'}`}
               </button>
             </div>
           </div>
@@ -606,7 +667,7 @@ export function VaultPage({
                           {group.items.length} copies → 1 · {displaySubtitle(group.merged)}
                         </div>
                         {group.hasPasswordConflict && (
-                          <div style={{ fontSize: 11, color: '#f5b971', marginTop: 2, fontWeight: 500 }}>
+                          <div style={{ fontSize: 11, color: 'var(--warn)', marginTop: 2, fontWeight: 500 }}>
                             Different passwords/PINs — keeps newest
                           </div>
                         )}
@@ -624,16 +685,18 @@ export function VaultPage({
                 .reduce((s, g) => s + g.removeCount, 0);
               return (
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                  <button type="button" className="btn btn-ghost" onClick={() => setDedupSelected(null)}>
+                  <button type="button" className="btn btn-ghost" onClick={() => setDedupSelected(null)} disabled={dedupBusy}>
                     Cancel
                   </button>
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={removeTotal === 0}
+                    disabled={removeTotal === 0 || dedupBusy}
                     onClick={confirmDedup}
                   >
-                    {removeTotal > 0
+                    {dedupBusy
+                      ? 'Removing…'
+                      : removeTotal > 0
                       ? `Merge & remove ${removeTotal} ${removeTotal === 1 ? 'duplicate' : 'duplicates'}`
                       : 'Select at least one group'}
                   </button>
@@ -663,7 +726,7 @@ function VaultDetailView({
   revealed: Record<string, boolean>;
   copiedKey: string | null;
   onToggleReveal: (key: string) => void;
-  onCopy: (key: string, label: string, value: string) => void;
+  onCopy: (key: string, label: string, value: string, isSecret?: boolean) => void;
   onToggleFavorite: () => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -799,7 +862,7 @@ function VaultDetailView({
                     <button
                       type="button"
                       className="vault-icon-btn"
-                      onClick={() => onCopy(copyId, spec.label, rawVal)}
+                      onClick={() => onCopy(copyId, spec.label, rawVal, isSecret)}
                       title={`Copy ${spec.label}`}
                     >
                       {copiedKey === copyId ? <Check size={16} className="pos" /> : <Copy size={16} />}
@@ -845,7 +908,7 @@ function VaultDetailView({
                       <button
                         type="button"
                         className="vault-icon-btn"
-                        onClick={() => onCopy(key, cf.label || 'Field', cf.value)}
+                        onClick={() => onCopy(key, cf.label || 'Field', cf.value, Boolean(cf.secret))}
                         title="Copy value"
                       >
                         {copiedKey === key ? <Check size={16} className="pos" /> : <Copy size={16} />}
@@ -879,7 +942,7 @@ function VaultDetailView({
               <button
                 type="button"
                 className="vault-icon-btn"
-                onClick={() => onCopy('notes', 'Notes', item.notes)}
+                onClick={() => onCopy('notes', 'Notes', item.notes, item.type === 'NOTE')}
                 title="Copy notes"
               >
                 {copiedKey === 'notes' ? <Check size={15} className="pos" /> : <Copy size={15} />}
@@ -945,6 +1008,15 @@ function VaultItemModal({
   const [genLen, setGenLen] = useState(16);
   const [genSymbols, setGenSymbols] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
 
   const specs = VAULT_SCHEMAS[type];
 
@@ -952,9 +1024,12 @@ function VaultItemModal({
     e.preventDefault();
     if (!title.trim()) return;
     setBusy(true);
+    setError(null);
     try {
+      const allowedKeys = new Set(VAULT_SCHEMAS[type].map((s) => s.key));
       const cleanedFields: Record<string, string> = {};
       for (const [k, v] of Object.entries(fields)) {
+        if (!allowedKeys.has(k)) continue;
         const trimmed = v.trim();
         if (trimmed) cleanedFields[k] = trimmed;
       }
@@ -983,6 +1058,8 @@ function VaultItemModal({
         createdAt: initial?.createdAt || now,
         updatedAt: now,
       });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save vault item');
     } finally {
       setBusy(false);
     }
@@ -1056,7 +1133,7 @@ function VaultItemModal({
                       style={{
                         fontSize: 11,
                         fontWeight: 600,
-                        color: strength.tone === 'pos' ? 'var(--pos)' : strength.tone === 'neg' ? 'var(--neg)' : '#f5b971',
+                        color: strength.tone === 'pos' ? 'var(--pos)' : strength.tone === 'neg' ? 'var(--neg)' : 'var(--warn)',
                       }}
                     >
                       {strength.label}
@@ -1195,10 +1272,10 @@ function VaultItemModal({
                 gap: 8,
               }}
             >
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <input
                   className="input"
-                  style={{ flex: 1, background: 'var(--surface)' }}
+                  style={{ flex: '1 1 160px', minWidth: 0, background: 'var(--surface)' }}
                   placeholder="Field name (e.g., Security Q, UPI ID)"
                   value={cf.label}
                   onChange={(e) =>
@@ -1207,7 +1284,7 @@ function VaultItemModal({
                 />
                 <input
                   className="input"
-                  style={{ flex: 1.2, background: 'var(--surface)' }}
+                  style={{ flex: '1.2 1 180px', minWidth: 0, background: 'var(--surface)' }}
                   placeholder="Value"
                   value={cf.value}
                   onChange={(e) =>
@@ -1247,6 +1324,12 @@ function VaultItemModal({
             placeholder="personal, banking, work, tax"
           />
         </div>
+
+        {error && (
+          <div className="neg" style={{ fontSize: 13 }}>
+            {error}
+          </div>
+        )}
 
         {/* Footer */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 6 }}>

@@ -4,14 +4,27 @@ import { CurrencySpec, Txn, WorkspacePayload, WorkspaceState } from './types';
 import { sortVaultItems, VaultItem } from './vaultTypes';
 import { seal, VaultKey } from './vaultCrypto';
 
+const MAX_FIRESTORE_PAYLOAD_BYTES = 900_000;
+
+function assertPayloadSize(payload: string, label: string) {
+  const bytes = new TextEncoder().encode(payload).length;
+  if (bytes > MAX_FIRESTORE_PAYLOAD_BYTES) {
+    throw new Error(`${label} is too large to sync (${Math.ceil(bytes / 1024)} KB; max 900 KB).`);
+  }
+}
+
 const WEB_DEVICE_ID = (() => {
   const key = 'kosh.web.deviceId';
-  let id = localStorage.getItem(key);
-  if (!id) {
-    id = 'web:' + Math.random().toString(36).slice(2, 12);
-    localStorage.setItem(key, id);
+  try {
+    let id = localStorage.getItem(key);
+    if (!id) {
+      id = 'web:' + Math.random().toString(36).slice(2, 12);
+      localStorage.setItem(key, id);
+    }
+    return id.slice(0, 80);
+  } catch {
+    return 'web:client';
   }
-  return id;
 })();
 
 const EMPTY_META: WorkspacePayload = {
@@ -43,9 +56,11 @@ export function subscribeWorkspaces(
 
   const metaCol = collection(db, 'users', uid, 'kosh_meta');
   const unsubMeta = onSnapshot(metaCol, (snap) => {
+    const activeCodes = new Set<string>();
     for (const d of snap.docs) {
       const data = d.data();
       const code = String(data.code || d.id);
+      activeCodes.add(code);
       const currency: CurrencySpec = {
         code,
         symbol: String(data.symbol || (code === 'INR' ? '₹' : '$')),
@@ -53,24 +68,27 @@ export function subscribeWorkspaces(
         indianGrouping: Boolean(data.indianGrouping),
         custom: Boolean(data.custom),
       };
-      let parsed: WorkspacePayload = EMPTY_META;
+      const prevMeta = state[code]?.meta;
+      let parsed: WorkspacePayload = prevMeta || EMPTY_META;
       try {
         if (typeof data.payload === 'string') {
           const obj = JSON.parse(data.payload);
-          parsed = {
-            koshBackup: obj.koshBackup || 3,
-            accounts: obj.accounts || [],
-            categories: obj.categories || [],
-            holdings: obj.holdings || [],
-            people: obj.people || [],
-            recurring: obj.recurring || [],
-            rules: obj.rules || [],
-            points: obj.points || [],
-            settings: obj.settings || [],
-          };
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            parsed = {
+              koshBackup: Number(obj.koshBackup) || 3,
+              accounts: Array.isArray(obj.accounts) ? obj.accounts : [],
+              categories: Array.isArray(obj.categories) ? obj.categories : [],
+              holdings: Array.isArray(obj.holdings) ? obj.holdings : [],
+              people: Array.isArray(obj.people) ? obj.people : [],
+              recurring: Array.isArray(obj.recurring) ? obj.recurring : [],
+              rules: Array.isArray(obj.rules) ? obj.rules : [],
+              points: Array.isArray(obj.points) ? obj.points : [],
+              settings: Array.isArray(obj.settings) ? obj.settings : [],
+            };
+          }
         }
       } catch {
-        // ignore malformed payload
+        // preserve previous valid meta on malformed payload
       }
       state[code] = {
         currency,
@@ -83,14 +101,19 @@ export function subscribeWorkspaces(
         const mCol = collection(db, 'users', uid, 'kosh_meta', code, 'months');
         const unsubM = onSnapshot(mCol, (mSnap) => {
           const byMonth: Record<string, Txn[]> = {};
+          const prevByMonth = state[code]?.txnsByMonth || {};
           for (const md of mSnap.docs) {
             const mData = md.data();
             const mKey = String(mData.month || md.id);
             try {
               const obj = JSON.parse(String(mData.payload || '{}'));
-              byMonth[mKey] = Array.isArray(obj.txns) ? obj.txns : [];
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                byMonth[mKey] = Array.isArray(obj.txns) ? obj.txns : [];
+              } else {
+                byMonth[mKey] = prevByMonth[mKey] || [];
+              }
             } catch {
-              byMonth[mKey] = [];
+              byMonth[mKey] = prevByMonth[mKey] || [];
             }
           }
           if (state[code]) {
@@ -99,6 +122,16 @@ export function subscribeWorkspaces(
           }
         });
         monthUnsubs.set(code, unsubM);
+      }
+    }
+    for (const code of Object.keys(state)) {
+      if (!activeCodes.has(code)) {
+        delete state[code];
+        const unsubM = monthUnsubs.get(code);
+        if (unsubM) {
+          unsubM();
+          monthUnsubs.delete(code);
+        }
       }
     }
     emit();
@@ -116,6 +149,7 @@ export async function saveMonthTxns(uid: string, code: string, monthKey: string,
     koshBackup: 3,
     txns: [...txns].sort((a, b) => b.timestamp - a.timestamp || b.id - a.id),
   });
+  assertPayloadSize(payload, 'Month transactions');
   await setDoc(doc(db, 'users', uid, 'kosh_meta', code, 'months', monthKey), {
     month: monthKey,
     updatedAt: Date.now(),
@@ -126,6 +160,7 @@ export async function saveMonthTxns(uid: string, code: string, monthKey: string,
 
 export async function saveWorkspaceMeta(uid: string, currency: CurrencySpec, meta: WorkspacePayload) {
   const payload = JSON.stringify({ ...meta, koshBackup: 3, txns: [] });
+  assertPayloadSize(payload, 'Workspace data');
   await setDoc(doc(db, 'users', uid, 'kosh_meta', currency.code), {
     code: currency.code,
     symbol: currency.symbol,
@@ -158,6 +193,7 @@ export function subscribeVault(
 export async function saveVaultItems(uid: string, items: VaultItem[], key: VaultKey) {
   const sorted = sortVaultItems(items);
   const payload = await seal(JSON.stringify({ vaultVersion: 1, items: sorted }), key);
+  assertPayloadSize(payload, 'Vault');
   await setDoc(doc(db, 'users', uid, 'kosh_vault', 'vault'), {
     version: 2,
     updatedAt: Date.now(),

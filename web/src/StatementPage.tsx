@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -21,7 +21,6 @@ interface Line {
 type PeriodMode = 'monthly' | '30d' | '90d' | 'all' | 'custom';
 type FlowFilter = 'all' | 'credit' | 'debit';
 
-const DAY = 86_400_000;
 const startOfDay = (y: number, m: number, d: number) => new Date(y, m, d).getTime();
 const daysIn = (y: number, m: number) => new Date(y, m + 1, 0).getDate();
 const fmt = (ts: number, opts: Intl.DateTimeFormatOptions) =>
@@ -33,6 +32,10 @@ const toIso = (ts: number) => {
 const parseIsoStart = (iso: string) => {
   const [y, m, d] = iso.split('-').map(Number);
   return y && m && d ? startOfDay(y, m - 1, d) : null;
+};
+const parseIsoEnd = (iso: string) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return y && m && d ? startOfDay(y, m - 1, d + 1) : null;
 };
 
 /**
@@ -65,21 +68,25 @@ export function StatementPage({
   const [search, setSearch] = useState('');
   const [newestFirst, setNewestFirst] = useState(false);
 
-  const todayStart = useMemo(() => {
+  const todayParts = useMemo(() => {
     const n = new Date();
-    return startOfDay(n.getFullYear(), n.getMonth(), n.getDate());
+    return { y: n.getFullYear(), m: n.getMonth(), d: n.getDate() };
   }, []);
 
-  const [customFrom, setCustomFrom] = useState(() => toIso(todayStart - 29 * DAY));
-  const [customTo, setCustomTo] = useState(() => toIso(todayStart));
+  const [customFrom, setCustomFrom] = useState(() =>
+    toIso(startOfDay(todayParts.y, todayParts.m, todayParts.d - 29)),
+  );
+  const [customTo, setCustomTo] = useState(() =>
+    toIso(startOfDay(todayParts.y, todayParts.m, todayParts.d)),
+  );
 
   const monthRange = (y: number, m: number): [number, number] => {
-    if (cycleDay == null) return [startOfDay(y, m, 1), startOfDay(y, m, daysIn(y, m)) + DAY];
+    if (cycleDay == null) return [startOfDay(y, m, 1), startOfDay(y, m + 1, 1)];
     const py = m === 0 ? y - 1 : y;
     const pm = m === 0 ? 11 : m - 1;
     return [
-      startOfDay(py, pm, Math.min(cycleDay, daysIn(py, pm))) + DAY,
-      startOfDay(y, m, Math.min(cycleDay, daysIn(y, m))) + DAY,
+      startOfDay(py, pm, Math.min(cycleDay, daysIn(py, pm)) + 1),
+      startOfDay(y, m, Math.min(cycleDay, daysIn(y, m)) + 1),
     ];
   };
 
@@ -100,18 +107,32 @@ export function StatementPage({
 
   const [monthIdx, setMonthIdx] = useState(latest);
 
+  useEffect(() => {
+    setMonthIdx(latest);
+  }, [cycleDay, latest]);
+
   const [from, to]: [number | null, number | null] = useMemo(() => {
     if (period === 'all') return [null, null];
-    if (period === '30d') return [todayStart - 29 * DAY, todayStart + DAY];
-    if (period === '90d') return [todayStart - 89 * DAY, todayStart + DAY];
+    if (period === '30d') {
+      return [
+        startOfDay(todayParts.y, todayParts.m, todayParts.d - 29),
+        startOfDay(todayParts.y, todayParts.m, todayParts.d + 1),
+      ];
+    }
+    if (period === '90d') {
+      return [
+        startOfDay(todayParts.y, todayParts.m, todayParts.d - 89),
+        startOfDay(todayParts.y, todayParts.m, todayParts.d + 1),
+      ];
+    }
     if (period === 'custom') {
-      const f = parseIsoStart(customFrom);
-      const t = parseIsoStart(customTo);
-      return [f, t != null ? t + DAY : null];
+      const loIso = customFrom && customTo && customFrom > customTo ? customTo : customFrom;
+      const hiIso = customFrom && customTo && customFrom > customTo ? customFrom : customTo;
+      return [parseIsoStart(loIso), parseIsoEnd(hiIso)];
     }
     return monthRange(Math.floor(monthIdx / 12), monthIdx % 12);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [period, monthIdx, cycleDay, todayStart, customFrom, customTo]);
+  }, [period, monthIdx, cycleDay, todayParts, customFrom, customTo]);
 
   // Complete chronological ledger for this account (oldest -> newest)
   const lines = useMemo<Line[]>(() => {
@@ -201,20 +222,27 @@ export function StatementPage({
     if (period === 'all') return 'All time';
     if (period === '30d') return 'Last 30 days';
     if (period === '90d') return 'Last 90 days';
-    if (period === 'custom') return `${customFrom} to ${customTo}`;
+    if (period === 'custom') {
+      const loIso = customFrom && customTo && customFrom > customTo ? customTo : customFrom;
+      const hiIso = customFrom && customTo && customFrom > customTo ? customFrom : customTo;
+      return `${loIso} to ${hiIso}`;
+    }
     if (from == null || to == null) return '';
     return cycleDay != null
-      ? `${fmt(from, { day: 'numeric', month: 'short' })} – ${fmt(to - DAY, { day: 'numeric', month: 'short', year: 'numeric' })}`
+      ? `${fmt(from, { day: 'numeric', month: 'short' })} – ${fmt(to - 1, { day: 'numeric', month: 'short', year: 'numeric' })}`
       : new Date(from).toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
   }, [period, from, to, cycleDay, customFrom, customTo]);
 
   const exportCsv = () => {
-    const q = (s: string) => `"${s.replace(/"/g, '""')}"`;
+    const q = (s: string) => {
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const n = (v: number) => v.toFixed(2);
     const d = (ts: number) => fmt(ts, { day: '2-digit', month: 'short', year: 'numeric' });
     const rows = [
       'Date,Description,Category,Reference,Debit (Dr),Credit (Cr),Balance',
-      `,${q('Opening balance')},,,,,${n(opening)}`,
+      ...(!isFiltered ? [`,${q('Opening balance')},,,,,${n(opening)}`] : []),
       ...shown.map((l) =>
         [
           d(l.t.timestamp),
@@ -226,7 +254,7 @@ export function StatementPage({
           n(l.balance),
         ].join(','),
       ),
-      `,${q('Closing balance')},,,,,${n(closing)}`,
+      ...(!isFiltered ? [`,${q('Closing balance')},,,,,${n(closing)}`] : []),
     ];
     const safePeriod = periodLabel.replace(/[^A-Za-z0-9 _-]/g, '').trim().replace(/ +/g, '-');
     const name = `${account.name}-${safePeriod || 'statement'}`.replace(/[^A-Za-z0-9_-]/g, '');
@@ -239,7 +267,7 @@ export function StatementPage({
   };
 
   const typeLabel = card ? 'Credit Card' : account.type === 'CASH' ? 'Cash' : account.type === 'WALLET' ? 'Wallet' : 'Bank Account';
-  const limit = card && account.creditLimit ? account.creditLimit : null;
+  const limit = card && account.creditLimit != null && account.creditLimit > 0 ? account.creditLimit : null;
   const owed = Math.max(0, -current);
   const used = limit ? owed / limit : 0;
 
@@ -251,7 +279,7 @@ export function StatementPage({
             ? fmt(from, { day: '2-digit', month: 'short', year: '2-digit' })
             : '—'
           : to != null
-          ? fmt(to - DAY, { day: '2-digit', month: 'short', year: '2-digit' })
+          ? fmt(to - 1, { day: '2-digit', month: 'short', year: '2-digit' })
           : fmt(Date.now(), { day: '2-digit', month: 'short', year: '2-digit' })}
       </td>
       <td colSpan={2} style={{ fontWeight: 600 }}>

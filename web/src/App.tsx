@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -113,6 +113,13 @@ export default function App() {
   const [editingHolding, setEditingHolding] = useState<Holding | 'new' | null>(null);
   const [redeemingHolding, setRedeemingHolding] = useState<Holding | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -181,30 +188,36 @@ export default function App() {
     return () => { cancelled = true; };
   }, [vaultPayload, vaultKey]);
 
-  // Auto-lock the unlocked vault after 10 minutes of inactivity in this tab.
+  // Auto-lock the unlocked vault after 10 minutes of inactivity in this tab (including backgrounded tabs).
   useEffect(() => {
     if (!vaultKey) return;
     const IDLE_MS = 10 * 60 * 1000;
-    let timer = window.setTimeout(() => {
+    let lastActiveAt = Date.now();
+    const lockExpired = () => {
       setVaultKey(null);
       setVaultItems([]);
       setVaultOpen(false);
       showToast('Vault auto-locked after 10 minutes of inactivity');
-    }, IDLE_MS);
+    };
+    let timer = window.setTimeout(lockExpired, IDLE_MS);
     const reset = () => {
+      lastActiveAt = Date.now();
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        setVaultKey(null);
-        setVaultItems([]);
-        setVaultOpen(false);
-        showToast('Vault auto-locked after 10 minutes of inactivity');
-      }, IDLE_MS);
+      timer = window.setTimeout(lockExpired, IDLE_MS);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastActiveAt >= IDLE_MS) {
+        window.clearTimeout(timer);
+        lockExpired();
+      }
     };
     const events: (keyof WindowEventMap)[] = ['mousemove', 'keydown', 'pointerdown', 'scroll'];
     events.forEach((ev) => window.addEventListener(ev, reset, { passive: true }));
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.clearTimeout(timer);
       events.forEach((ev) => window.removeEventListener(ev, reset));
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [vaultKey]);
 
@@ -217,7 +230,11 @@ export default function App() {
 
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+    if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 2800);
   };
 
   if (!authReady) {
@@ -258,6 +275,9 @@ export default function App() {
                   className={`chip ${c === activeCode ? 'active' : ''}`}
                   onClick={() => {
                     setActiveCode(c);
+                    setStatementId(null);
+                    setQuery('');
+                    setTypeFilter('ALL');
                     setActivityFilter(EMPTY_ACTIVITY_FILTER);
                   }}
                 >
@@ -404,22 +424,38 @@ export default function App() {
             onAddHolding={() => setEditingHolding('new')}
             onRedeemHolding={(h) => setRedeemingHolding(h)}
             onSaveHoldingsBulk={async (updatedMap) => {
-              const deltas = deriveWorkspace(ws).holdingDeltas;
+              const dWs = deriveWorkspace(ws);
+              const deltas = dWs.holdingDeltas;
+              const derivedById = new Map(dWs.holdings.map((h) => [h.id, h]));
               const nextHoldings = ws.meta.holdings.map((h) => {
                 const edited = updatedMap[h.id];
                 if (!edited) return h;
+                const prevDerived = derivedById.get(h.id);
                 const d = deltas.get(h.id) || 0;
                 const isLoan = Boolean(HOLDING_KINDS[edited.kind]?.liability);
+                const invUnchanged = prevDerived != null && edited.invested === prevDerived.invested;
+                const valUnchanged = prevDerived != null && edited.currentValue === prevDerived.currentValue;
+                const storedInvested = invUnchanged
+                  ? h.invested
+                  : isLoan
+                  ? Math.max(0, edited.invested)
+                  : Math.max(0, Number((edited.invested - d).toFixed(2)));
+                const storedValue = valUnchanged
+                  ? h.currentValue
+                  : isLoan
+                  ? Math.max(0, Number((edited.currentValue + d).toFixed(2)))
+                  : Math.max(0, Number((edited.currentValue - d).toFixed(2)));
                 return {
                   ...edited,
-                  invested: isLoan ? edited.invested : edited.invested - d,
-                  currentValue: isLoan ? edited.currentValue + d : edited.currentValue - d,
+                  invested: storedInvested,
+                  currentValue: storedValue,
                 };
               });
               await saveWorkspaceMeta(user.uid, ws.currency, { ...ws.meta, holdings: nextHoldings });
               const n = Object.keys(updatedMap).length;
               showToast(`Saved ${n} ${n === 1 ? 'investment' : 'investments'} & synced`);
             }}
+            onToast={showToast}
             onSaveCategory={async (nextCat, prevName) => {
               const renamed = prevName !== null && prevName !== nextCat.name;
               const nextCategories =
@@ -577,6 +613,7 @@ export default function App() {
               rules: detachFromList(ws.meta.rules),
               recurring: detachFromList(ws.meta.recurring),
             });
+            if (statementId === account.id) setStatementId(null);
             setEditingAccount(null);
             showToast(`Deleted "${account.name}" & synced to phone`);
           }}
@@ -632,10 +669,12 @@ export default function App() {
 
       {toast && (
         <div
+          className="no-print"
           style={{
             position: 'fixed',
             bottom: 28,
             right: 28,
+            maxWidth: 'calc(100vw - 32px)',
             background: 'var(--surface-solid)',
             backdropFilter: 'blur(24px) saturate(180%)',
             WebkitBackdropFilter: 'blur(24px) saturate(180%)',
@@ -726,16 +765,34 @@ function AuthScreen() {
           Sign in with the same account you connected in the Kosh Android app.
         </p>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" className={`chip ${mode === 'in' ? 'active' : ''}`} onClick={() => setMode('in')}>
+          <button
+            type="button"
+            className={`chip ${mode === 'in' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('in');
+              setError(null);
+              setInfo(null);
+            }}
+          >
             Sign in
           </button>
-          <button type="button" className={`chip ${mode === 'up' ? 'active' : ''}`} onClick={() => setMode('up')}>
+          <button
+            type="button"
+            className={`chip ${mode === 'up' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('up');
+              setError(null);
+              setInfo(null);
+            }}
+          >
             Create account
           </button>
         </div>
         <input
           className="input"
           type="email"
+          aria-label="Email address"
+          autoComplete="email"
           placeholder="Email address"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
@@ -744,6 +801,8 @@ function AuthScreen() {
         <input
           className="input"
           type="password"
+          aria-label="Password"
+          autoComplete={mode === 'in' ? 'current-password' : 'new-password'}
           placeholder="Password (6+ characters)"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
@@ -810,6 +869,7 @@ function WorkspaceView({
   onSaveHoldingsBulk,
   onSaveCategory,
   onDeleteCategory,
+  onToast,
   statementId,
   onOpenStatement,
 }: {
@@ -840,6 +900,7 @@ function WorkspaceView({
   onSaveHoldingsBulk: (updated: Record<number, Holding>) => Promise<void>;
   onSaveCategory: (cat: Category, prevName: string | null) => Promise<void>;
   onDeleteCategory: (cat: Category) => Promise<void>;
+  onToast: (msg: string) => void;
   statementId: number | null;
   onOpenStatement: (id: number | null) => void;
 }) {
@@ -852,6 +913,13 @@ function WorkspaceView({
   const [quickEdit, setQuickEdit] = useState(false);
   const [invDrafts, setInvDrafts] = useState<Record<number, Holding>>({});
   const [savingBulk, setSavingBulk] = useState(false);
+
+  useEffect(() => {
+    setInvTab('active');
+    setInvKindFilter('ALL');
+    setQuickEdit(false);
+    setInvDrafts({});
+  }, [ws.currency.code]);
 
   const [invSort, setInvSort] = useState<{
     col: 'name' | 'kind' | 'institution' | 'reference' | 'invested' | 'currentValue' | 'rate' | 'maturityDate';
@@ -963,6 +1031,12 @@ function WorkspaceView({
         onEditTxn={onEditTxn}
         onOpenAccount={(a) => onOpenStatement(a.id)}
         onNavigate={(nextPage) => onPage(nextPage)}
+        onViewIncome={() => {
+          onQuery('');
+          onActivityFilter(EMPTY_ACTIVITY_FILTER);
+          onTypeFilter('INCOME');
+          onPage('activity');
+        }}
         onFilterCategory={(cat) => {
           const [y, m] = month.split('-').map(Number);
           const lastDay = new Date(y, m, 0).getDate();
@@ -1064,17 +1138,23 @@ function WorkspaceView({
   const loans = derived.holdings.filter((h) => HOLDING_KINDS[h.kind]?.liability);
   const exportCsv = () => {
     const header = ['ID', 'Name', 'Type', 'Institution', 'Reference', 'Invested', 'Current Value', 'Rate %', 'Start Date', 'Maturity Date', 'Risk', 'Note'];
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const esc = (v: unknown) => {
+      const s = String(v ?? '');
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = investments.map((h) =>
       [h.id, h.name, HOLDING_KINDS[h.kind]?.label || h.kind, h.institution, h.reference, h.invested, h.currentValue, h.rate, h.startDate, h.maturityDate, h.risk, h.note]
         .map(esc)
         .join(','),
     );
     const blob = new Blob(['\uFEFF' + [header.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `kosh-${cur.code.toLowerCase()}-investments.csv`;
     a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -1244,6 +1324,8 @@ function WorkspaceView({
                       await onSaveHoldingsBulk(invDrafts);
                       setInvDrafts({});
                       setQuickEdit(false);
+                    } catch (err) {
+                      onToast(err instanceof Error ? `Save failed: ${err.message}` : 'Failed to save changes');
                     } finally {
                       setSavingBulk(false);
                     }
@@ -1660,20 +1742,40 @@ function TxnModal({
     initial?.category === 'Investment Redemption' ? 'REDEEM' : 'INVEST',
   );
   const [note, setNote] = useState(initial?.note || '');
-  const [dateStr, setDateStr] = useState(() => {
+  const initialDateStr = useMemo(() => {
     if (!initial && defaultDate) return defaultDate;
     const d = new Date(initial?.timestamp || Date.now());
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  });
+  }, [initial, defaultDate]);
+  const [dateStr, setDateStr] = useState(initialDateStr);
   const initialWarranty = useMemo(() => parseWarranty(initial?.warranty) || EMPTY_WARRANTY, [initial]);
   const [warranty, setWarranty] = useState<WarrantyInfo>(initialWarranty);
   const [showWarranty, setShowWarranty] = useState(() => !isWarrantyEmpty(parseWarranty(initial?.warranty)));
   const [pendingFiles, setPendingFiles] = useState<Record<string, Uint8Array>>({});
   const [fileBusy, setFileBusy] = useState(false);
   const [fileErr, setFileErr] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
+
   const cats = ws.meta.categories.filter((c) => (type === 'INCOME' ? c.income : !c.income));
+
+  const switchType = (nextType: TxnType) => {
+    setType(nextType);
+    if (nextType !== 'TRANSFER') {
+      const nextCats = ws.meta.categories.filter((c) => (nextType === 'INCOME' ? c.income : !c.income));
+      if (!nextCats.some((c) => c.name === category)) {
+        setCategory(nextCats[0]?.name || (nextType === 'INCOME' ? 'Other Income' : 'Other'));
+      }
+    }
+  };
 
   const handleAttachFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -1709,10 +1811,22 @@ function TxnModal({
       }
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
-      const blob = new Blob([copy], { type: mime });
-      const url = URL.createObjectURL(blob);
-      window.open(url, '_blank', 'noopener');
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const safeInlineMimes = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+      const normalizedMime = (mime || '').toLowerCase().split(';')[0].trim();
+      if (safeInlineMimes.has(normalizedMime)) {
+        const blob = new Blob([copy], { type: normalizedMime });
+        const url = URL.createObjectURL(blob);
+        window.open(url, '_blank', 'noopener');
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } else {
+        const blob = new Blob([copy], { type: 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = att.name || 'receipt';
+        a.click();
+        URL.revokeObjectURL(url);
+      }
     } catch (err) {
       setFileErr(err instanceof Error ? err.message : 'Could not load receipt file');
     } finally {
@@ -1723,7 +1837,10 @@ function TxnModal({
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const val = parseFloat(amount);
-    if (!val || val <= 0) return;
+    if (!val || val <= 0) {
+      setFileErr('Please enter an amount greater than 0.');
+      return;
+    }
     setSaving(true);
     setFileErr(null);
     try {
@@ -1743,7 +1860,10 @@ function TxnModal({
       }
 
       const [y, m, day] = dateStr.split('-').map(Number);
-      const ts = new Date(y, m - 1, day, 12, 0).getTime();
+      const ts =
+        initial && dateStr === initialDateStr
+          ? initial.timestamp
+          : new Date(y, m - 1, day, 12, 0).getTime();
       const isHoldingTransfer = type === 'TRANSFER' && transferLink === 'HOLDING' && holdingId !== '';
       const pickedHolding = isHoldingTransfer ? ws.meta.holdings.find((h) => h.id === Number(holdingId)) : undefined;
       const isLoanHolding = Boolean(pickedHolding && HOLDING_KINDS[pickedHolding.kind]?.liability);
@@ -1800,7 +1920,20 @@ function TxnModal({
       };
       await onSave(txn, initial ? monthKeyOf(initial.timestamp) : null);
     } catch (err) {
-      setFileErr(err instanceof Error ? err.message : 'Could not save receipt files');
+      setFileErr(err instanceof Error ? err.message : 'Could not save transaction');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!initial) return;
+    setSaving(true);
+    setFileErr(null);
+    try {
+      await onDelete(initial);
+    } catch (err) {
+      setFileErr(err instanceof Error ? err.message : 'Could not delete transaction');
     } finally {
       setSaving(false);
     }
@@ -1818,7 +1951,7 @@ function TxnModal({
 
         <div style={{ display: 'flex', gap: 8 }}>
           {(['EXPENSE', 'INCOME', 'TRANSFER'] as const).map((t) => (
-            <button key={t} type="button" className={`chip ${type === t ? 'active' : ''}`} onClick={() => setType(t)}>
+            <button key={t} type="button" className={`chip ${type === t ? 'active' : ''}`} onClick={() => switchType(t)}>
               {t === 'EXPENSE' ? 'Spent' : t === 'INCOME' ? 'Received' : 'Transfer'}
             </button>
           ))}
@@ -1831,10 +1964,14 @@ function TxnModal({
           <input
             className="input tnum"
             type="number"
+            min="0.01"
             step="0.01"
             placeholder={`Amount (${ws.currency.symbol})`}
             value={amount}
-            onChange={(e) => setAmount(e.target.value)}
+            onChange={(e) => {
+              setAmount(e.target.value);
+              setFileErr(null);
+            }}
             required
             autoFocus
           />
@@ -2125,7 +2262,7 @@ function TxnModal({
               {(() => {
                 const days = daysUntilExpiry(warranty);
                 if (days === null) return null;
-                const color = days < 0 ? 'var(--neg)' : days <= 30 ? '#f5b971' : 'var(--pos)';
+                const color = days < 0 ? 'var(--neg)' : days <= 30 ? 'var(--warn)' : 'var(--pos)';
                 const txt =
                   days < 0
                     ? `Expired ${-days} ${days === -1 ? 'day' : 'days'} ago`
@@ -2224,19 +2361,69 @@ function TxnModal({
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
-          {initial && (
-            <button type="button" className="btn btn-danger" style={{ marginRight: 'auto' }} onClick={() => onDelete(initial)}>
-              <Trash2 size={15} /> Delete
+        {fileErr && !showWarranty && (
+          <div className="neg" style={{ fontSize: 13 }}>
+            {fileErr}
+          </div>
+        )}
+
+        {confirmDelete && initial ? (
+          <div
+            style={{
+              padding: 14,
+              borderRadius: 14,
+              background: 'color-mix(in srgb, var(--neg) 12%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--neg) 35%, transparent)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+              Delete this transaction? This will sync to your phone.
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: '7px 12px', fontSize: 13 }}
+                onClick={() => setConfirmDelete(false)}
+                disabled={saving}
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ padding: '7px 12px', fontSize: 13 }}
+                onClick={handleDelete}
+                disabled={saving}
+              >
+                {saving ? 'Deleting…' : 'Confirm delete'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
+            {initial && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ marginRight: 'auto' }}
+                onClick={() => setConfirmDelete(true)}
+                disabled={saving}
+              >
+                <Trash2 size={15} /> Delete
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+              Cancel
             </button>
-          )}
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? 'Saving…' : 'Save'}
-          </button>
-        </div>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+          </div>
+        )}
       </form>
     </div>
   );
@@ -2279,6 +2466,14 @@ function AccountModal({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
 
   const isCard = type === 'CREDIT_CARD';
 
@@ -2574,18 +2769,32 @@ function HoldingModal({
 }) {
   const derived = useMemo(() => deriveWorkspace(ws), [ws]);
   const linkedDelta = initial ? derived.holdingDeltas.get(initial.id) || 0 : 0;
+  const storedHolding = initial ? ws.meta.holdings.find((h) => h.id === initial.id) || null : null;
+  const initialInvStr = initial ? String(initial.invested) : '';
+  const initialValStr = initial ? String(initial.currentValue) : '';
+  const initialIsLiability = initial ? Boolean(HOLDING_KINDS[initial.kind]?.liability) : false;
 
   const [name, setName] = useState(initial?.name || '');
   const [kind, setKind] = useState<HoldingKind>(initial?.kind || 'FD');
   const [institution, setInstitution] = useState(initial?.institution || '');
   const [reference, setReference] = useState(initial?.reference || '');
-  const [invested, setInvested] = useState(initial ? String(initial.invested) : '');
-  const [currentValue, setCurrentValue] = useState(initial ? String(initial.currentValue) : '');
+  const [invested, setInvested] = useState(initialInvStr);
+  const [currentValue, setCurrentValue] = useState(initialValStr);
   const [rate, setRate] = useState(initial?.rate != null ? String(initial.rate) : '');
   const [startDate, setStartDate] = useState(initial?.startDate || '');
   const [maturityDate, setMaturityDate] = useState(initial?.maturityDate || '');
   const [note, setNote] = useState(initial?.note || '');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
 
   const isLiability = Boolean(HOLDING_KINDS[kind]?.liability);
 
@@ -2593,30 +2802,58 @@ function HoldingModal({
     e.preventDefault();
     if (!name.trim()) return;
     setSaving(true);
-    const inv = parseFloat(invested) || 0;
-    const val = currentValue.trim() !== '' ? parseFloat(currentValue) || 0 : inv;
-    const storedInvested = isLiability ? inv : Math.max(0, Number((inv - linkedDelta).toFixed(2)));
-    const storedValue = isLiability
-      ? Math.max(0, Number((val + linkedDelta).toFixed(2)))
-      : Math.max(0, Number((val - linkedDelta).toFixed(2)));
-    await onSave({
-      id: initial?.id || Date.now(),
-      name: name.trim(),
-      kind,
-      institution: institution.trim() || null,
-      reference: reference.trim() || null,
-      invested: storedInvested,
-      currentValue: storedValue,
-      rate: rate ? parseFloat(rate) : null,
-      startDate: startDate || null,
-      maturityDate: maturityDate || null,
-      maturityValue: initial?.maturityValue ?? null,
-      units: initial?.units ?? null,
-      monthly: initial?.monthly ?? null,
-      risk: initial?.risk ?? null,
-      note: note.trim(),
-    });
-    setSaving(false);
+    setError(null);
+    try {
+      const inv = parseFloat(invested) || 0;
+      const val = currentValue.trim() !== '' ? parseFloat(currentValue) || 0 : inv;
+      const sameSignMode = initial != null && isLiability === initialIsLiability;
+      const storedInvested =
+        storedHolding && sameSignMode && invested === initialInvStr
+          ? storedHolding.invested
+          : isLiability
+          ? Math.max(0, inv)
+          : Math.max(0, Number((inv - linkedDelta).toFixed(2)));
+      const storedValue =
+        storedHolding && sameSignMode && currentValue === initialValStr
+          ? storedHolding.currentValue
+          : isLiability
+          ? Math.max(0, Number((val + linkedDelta).toFixed(2)))
+          : Math.max(0, Number((val - linkedDelta).toFixed(2)));
+      await onSave({
+        id: initial?.id || Date.now(),
+        name: name.trim(),
+        kind,
+        institution: institution.trim() || null,
+        reference: reference.trim() || null,
+        invested: storedInvested,
+        currentValue: storedValue,
+        rate: rate ? parseFloat(rate) : null,
+        startDate: startDate || null,
+        maturityDate: maturityDate || null,
+        maturityValue: initial?.maturityValue ?? null,
+        units: initial?.units ?? null,
+        monthly: initial?.monthly ?? null,
+        risk: initial?.risk ?? null,
+        note: note.trim(),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save investment');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!initial) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onDelete(initial);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete investment');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -2763,24 +3000,74 @@ function HoldingModal({
           );
         })()}
 
-        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6, flexWrap: 'wrap' }}>
-          {initial && (
-            <button type="button" className="btn btn-danger" style={{ marginRight: 'auto' }} onClick={() => onDelete(initial)}>
-              <Trash2 size={15} /> Delete
+        {error && (
+          <div className="neg" style={{ fontSize: 13 }}>
+            {error}
+          </div>
+        )}
+
+        {confirmDelete && initial ? (
+          <div
+            style={{
+              padding: 14,
+              borderRadius: 14,
+              background: 'color-mix(in srgb, var(--neg) 12%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--neg) 35%, transparent)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+              Delete <strong>{initial.name}</strong>? This will sync to your phone.
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: '7px 12px', fontSize: 13 }}
+                onClick={() => setConfirmDelete(false)}
+                disabled={saving}
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ padding: '7px 12px', fontSize: 13 }}
+                onClick={handleDelete}
+                disabled={saving}
+              >
+                {saving ? 'Deleting…' : 'Confirm delete'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6, flexWrap: 'wrap' }}>
+            {initial && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ marginRight: 'auto' }}
+                onClick={() => setConfirmDelete(true)}
+                disabled={saving}
+              >
+                <Trash2 size={15} /> Delete
+              </button>
+            )}
+            {onRedeem && (
+              <button type="button" className="btn btn-ghost" onClick={onRedeem} disabled={saving}>
+                Redeem to account
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+              Cancel
             </button>
-          )}
-          {onRedeem && (
-            <button type="button" className="btn btn-ghost" onClick={onRedeem}>
-              Redeem to account
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? 'Saving…' : 'Save'}
             </button>
-          )}
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? 'Saving…' : 'Save'}
-          </button>
-        </div>
+          </div>
+        )}
       </form>
     </div>
   );
@@ -2808,32 +3095,54 @@ function RedeemHoldingModal({
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   });
   const [note, setNote] = useState(`Redeemed ${holding.name}`);
+  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const val = parseFloat(amount);
-    if (!val || val <= 0 || toAccountId === '') return;
+    if (!val || val <= 0) {
+      setError('Please enter a redemption amount greater than 0.');
+      return;
+    }
+    if (toAccountId === '') {
+      setError('Please select an account to credit.');
+      return;
+    }
     setSaving(true);
-    const [y, m, day] = dateStr.split('-').map(Number);
-    const ts = new Date(y, m - 1, day, 12, 0).getTime();
-    const accName = ws.meta.accounts.find((a) => a.id === Number(toAccountId))?.name || 'account';
-    const txn: Txn = {
-      id: Date.now(),
-      syncId: crypto.randomUUID(),
-      amount: val,
-      type: 'TRANSFER',
-      category: 'Investment Redemption',
-      accountId: null,
-      toAccountId: Number(toAccountId),
-      holdingId: holding.id,
-      note: note.trim() || `Redeemed ${holding.name}`,
-      timestamp: ts,
-      source: 'MANUAL',
-      reviewed: true,
-    };
-    await onRedeem(txn, accName);
-    setSaving(false);
+    setError(null);
+    try {
+      const [y, m, day] = dateStr.split('-').map(Number);
+      const ts = new Date(y, m - 1, day, 12, 0).getTime();
+      const accName = ws.meta.accounts.find((a) => a.id === Number(toAccountId))?.name || 'account';
+      const txn: Txn = {
+        id: Date.now(),
+        syncId: crypto.randomUUID(),
+        amount: val,
+        type: 'TRANSFER',
+        category: 'Investment Redemption',
+        accountId: null,
+        toAccountId: Number(toAccountId),
+        holdingId: holding.id,
+        note: note.trim() || `Redeemed ${holding.name}`,
+        timestamp: ts,
+        source: 'MANUAL',
+        reviewed: true,
+      };
+      await onRedeem(txn, accName);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to redeem investment');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -2866,7 +3175,7 @@ function RedeemHoldingModal({
             autoFocus
           />
           <div className="dim" style={{ fontSize: 12, marginTop: 4 }}>
-            Credits the chosen account and reduces this {HOLDING_KINDS[holding.kind]?.label.toLowerCase() || 'investment'} (to ₹0 on full redemption).
+            Credits the chosen account and reduces this {HOLDING_KINDS[holding.kind]?.label.toLowerCase() || 'investment'} (to {formatMoney(0, ws.currency, false)} on full redemption).
           </div>
         </div>
 
@@ -2906,8 +3215,14 @@ function RedeemHoldingModal({
           </div>
         </div>
 
+        {error && (
+          <div className="neg" style={{ fontSize: 13 }}>
+            {error}
+          </div>
+        )}
+
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
+          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={saving || toAccountId === ''}>

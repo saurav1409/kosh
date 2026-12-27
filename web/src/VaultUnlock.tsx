@@ -61,7 +61,7 @@ export function VaultUnlock({ payload, onKey }: { payload: string | null; onKey:
           style={{ width: '100%', marginBottom: 10 }}
         />
       )}
-      {error && <p style={{ color: 'var(--danger, #e5484d)', margin: '4px 0 10px' }}>{error}</p>}
+      {error && <p style={{ color: 'var(--neg)', margin: '4px 0 10px' }}>{error}</p>}
       <button className="btn btn-primary" type="submit" disabled={busy}>
         {busy ? 'Working…' : sealed ? 'Unlock' : 'Set passphrase'}
       </button>

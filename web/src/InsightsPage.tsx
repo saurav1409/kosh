@@ -35,7 +35,7 @@ export function InsightsPage({
   useEffect(() => {
     setPickedSlice(-1);
     setPickedDay(-1);
-  }, [month]);
+  }, [month, ws.currency.code]);
 
   const monthTxns = ws.txnsByMonth[month] || [];
   const prevMonthKey = shiftMonth(month, -1);
@@ -144,8 +144,8 @@ export function InsightsPage({
     return [...map.values()].sort((a, b) => b.total - a.total);
   }, [monthTxns, derived.accountMap]);
 
-  // Last 6 months series
-  const months6 = Array.from({ length: 6 }, (_, i) => shiftMonth(currentMonthKey, i - 5));
+  // Last 6 months series anchored to the selected month
+  const months6 = Array.from({ length: 6 }, (_, i) => shiftMonth(month, i - 5));
   const series6 = months6.map((mk) => {
     const l = ws.txnsByMonth[mk] || [];
     return {
@@ -427,7 +427,8 @@ export function InsightsPage({
             ))}
           </div>
 
-          <table className="table" style={{ marginTop: 10 }}>
+          <div style={{ overflowX: 'auto', marginTop: 10 }}>
+          <table className="table">
             <thead>
               <tr>
                 <th>Month</th>
@@ -457,6 +458,7 @@ export function InsightsPage({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 

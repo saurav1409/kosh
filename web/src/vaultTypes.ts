@@ -210,11 +210,13 @@ export function matchesVaultQuery(item: VaultItem, rawQuery: string): boolean {
     if (cf.label.toLowerCase().includes(q)) return true;
     if (!cf.secret && cf.value.toLowerCase().includes(q)) return true;
   }
-  const digits = q.replace(/\D/g, '');
-  if (digits.length >= 2 && digits.length <= 4) {
-    const cardLast4 = (item.fields?.cardNumber || '').replace(/\D/g, '').slice(-4);
-    const acctLast4 = (item.fields?.accountNumber || '').replace(/\D/g, '').slice(-4);
-    if (cardLast4.includes(digits) || acctLast4.includes(digits)) return true;
+  if (/^[\d\s•*xX-]+$/.test(q)) {
+    const digits = q.replace(/\D/g, '');
+    if (digits.length >= 2 && digits.length <= 4) {
+      const cardLast4 = (item.fields?.cardNumber || '').replace(/\D/g, '').slice(-4);
+      const acctLast4 = (item.fields?.accountNumber || '').replace(/\D/g, '').slice(-4);
+      if (cardLast4.includes(digits) || acctLast4.includes(digits)) return true;
+    }
   }
   return false;
 }
@@ -343,12 +345,14 @@ export interface VaultDuplicateGroup {
 
 const SECRET_CONFLICT_KEYS = [
   'password',
+  'totpSecret',
   'netbankingPassword',
   'transactionPassword',
   'upiPin',
   'atmPin',
   'pin',
   'cvv',
+  'idNumber',
 ];
 
 function normText(s?: string): string {
@@ -375,13 +379,13 @@ export function vaultDedupKey(item: VaultItem): string {
     }
     case 'BANK': {
       const digits = (f.accountNumber || '').replace(/\D/g, '');
-      if (digits.length >= 4) return `BANK:n:${digits}`;
-      return `BANK:t:${titleNorm}|${normText(f.bankName)}`;
+      if (digits.length >= 6) return `BANK:n:${digits}`;
+      return `BANK:t:${titleNorm}|${normText(f.bankName)}${digits ? `|${digits}` : ''}`;
     }
     case 'CARD': {
       const digits = (f.cardNumber || '').replace(/\D/g, '');
-      if (digits.length >= 4) return `CARD:n:${digits}`;
-      return `CARD:t:${titleNorm}|${normText(f.bankName)}`;
+      if (digits.length >= 6) return `CARD:n:${digits}`;
+      return `CARD:t:${titleNorm}|${normText(f.bankName)}${digits ? `|${digits}` : ''}`;
     }
     case 'IDENTITY': {
       const idNorm = (f.idNumber || '').replace(/\s+/g, '').toLowerCase();
@@ -492,18 +496,34 @@ export function findVaultDuplicateGroups(items: VaultItem[]): VaultDuplicateGrou
 
 export function applyVaultDedup(items: VaultItem[], groupsToMerge: VaultDuplicateGroup[]): VaultItem[] {
   if (groupsToMerge.length === 0) return items;
+  const removeItems = new Set<VaultItem>();
+  const replacements = new Map<VaultItem, VaultItem>();
   const removeIds = new Set<string>();
-  const replacements = new Map<string, VaultItem>();
+  const replacementById = new Map<string, VaultItem>();
   for (const g of groupsToMerge) {
-    replacements.set(g.merged.id, g.merged);
-    for (const it of g.items) {
-      if (it.id !== g.merged.id) removeIds.add(it.id);
+    const keeper = g.items[0];
+    if (keeper) replacements.set(keeper, g.merged);
+    replacementById.set(g.merged.id, g.merged);
+    for (let i = 0; i < g.items.length; i++) {
+      const it = g.items[i];
+      if (i > 0) {
+        removeItems.add(it);
+        if (it.id !== g.merged.id) removeIds.add(it.id);
+      }
     }
   }
+  const emittedIds = new Set<string>();
   const out: VaultItem[] = [];
   for (const it of items) {
-    if (removeIds.has(it.id)) continue;
-    out.push(replacements.get(it.id) || it);
+    if (removeItems.has(it) || removeIds.has(it.id)) continue;
+    const rep = replacements.get(it) || replacementById.get(it.id);
+    if (rep) {
+      if (emittedIds.has(rep.id)) continue;
+      emittedIds.add(rep.id);
+      out.push(rep);
+    } else {
+      out.push(it);
+    }
   }
   return out;
 }

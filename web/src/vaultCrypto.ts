@@ -6,6 +6,7 @@
 export const ENC = 'AES-256-GCM';
 export const KDF = 'PBKDF2-HMAC-SHA256';
 export const ITERATIONS = 310_000;
+export const MIN_ITERATIONS = 100_000;
 export const MIN_PASSPHRASE = 8;
 
 export interface VaultKey {
@@ -30,21 +31,36 @@ const b64e = (b: Uint8Array) => {
 };
 const b64d = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
-export function isSealed(payload: unknown): boolean {
-  if (typeof payload !== 'string') return false;
+function parseEnvelope(payload: unknown): Envelope | null {
+  if (typeof payload !== 'string') return null;
   try {
-    return JSON.parse(payload)?.enc === ENC;
+    const obj = JSON.parse(payload);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (obj.enc !== ENC) return null;
+    if (typeof obj.salt !== 'string' || !obj.salt) return null;
+    if (typeof obj.iv !== 'string' || !obj.iv) return null;
+    if (typeof obj.ct !== 'string' || !obj.ct) return null;
+    return obj as Envelope;
   } catch {
-    return false;
+    return null;
   }
 }
 
+export function isSealed(payload: unknown): boolean {
+  return parseEnvelope(payload) !== null;
+}
+
 export function saltOf(envelope: string): Uint8Array {
-  return b64d((JSON.parse(envelope) as Envelope).salt);
+  const env = parseEnvelope(envelope);
+  if (!env) throw new Error('Invalid vault envelope: missing or malformed salt/iv/ct');
+  return b64d(env.salt);
 }
 
 export function iterationsOf(envelope: string): number {
-  return Number((JSON.parse(envelope) as Envelope).iter) || ITERATIONS;
+  const env = parseEnvelope(envelope);
+  const iter = Number(env?.iter);
+  if (!Number.isFinite(iter) || iter < MIN_ITERATIONS) return ITERATIONS;
+  return Math.floor(iter);
 }
 
 export function sameSalt(a: Uint8Array, b: Uint8Array): boolean {
@@ -83,7 +99,10 @@ export class WrongPassphrase extends Error {
 }
 
 export async function open(envelope: string, k: VaultKey): Promise<string> {
-  const env = JSON.parse(envelope) as Envelope;
+  const env = parseEnvelope(envelope);
+  if (!env || env.enc !== ENC || env.kdf !== KDF) {
+    throw new WrongPassphrase();
+  }
   try {
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(env.iv) as BufferSource }, k.key, b64d(env.ct) as BufferSource);
     return new TextDecoder().decode(plain);

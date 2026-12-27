@@ -285,7 +285,11 @@ export function ActivityPage({
 
   const exportCsv = () => {
     const header = ['Date', 'Type', 'Category', 'Merchant / Note', 'Account', 'To Account', 'Amount', 'Tags', 'Source'];
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const esc = (v: unknown) => {
+      const s = String(v ?? '');
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const rows = filteredTxns.map((t) => [
       toIsoDate(new Date(t.timestamp)),
       t.type,
@@ -300,10 +304,12 @@ export function ActivityPage({
     const blob = new Blob(['\uFEFF' + [header.join(','), ...rows].join('\n')], {
       type: 'text/csv;charset=utf-8;',
     });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `kosh-${cur.code.toLowerCase()}-activity.csv`;
     a.click();
+    URL.revokeObjectURL(url);
   };
 
   const resetAllFilters = () => {
@@ -395,11 +401,8 @@ export function ActivityPage({
           {(['ALL', 'EXPENSE', 'INCOME', 'TRANSFER'] as const).map((tf) => (
             <button
               key={tf}
-              className={`chip ${typeFilter === tf && filter.source !== 'WARRANTY' ? 'active' : ''}`}
-              onClick={() => {
-                onTypeFilter(tf);
-                if (filter.source === 'WARRANTY') onFilter({ ...filter, source: 'ALL' });
-              }}
+              className={`chip ${typeFilter === tf ? 'active' : ''}`}
+              onClick={() => onTypeFilter(tf)}
             >
               {tf === 'ALL' ? 'All' : tf === 'EXPENSE' ? 'Spending' : tf === 'INCOME' ? 'Income' : 'Transfers'}
             </button>
@@ -635,6 +638,7 @@ export function ActivityPage({
                     ['AUTO', 'Auto-captured'],
                     ['MANUAL', 'Manual'],
                     ['UNREVIEWED', 'Needs review'],
+                    ['WARRANTY', '🛡️ Warranties'],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -774,6 +778,8 @@ export function ActivityPage({
                 ? 'Auto-captured'
                 : filter.source === 'MANUAL'
                 ? 'Manual'
+                : filter.source === 'WARRANTY'
+                ? '🛡️ Warranties'
                 : 'Needs review'}
               <X size={13} />
             </button>

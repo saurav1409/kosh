@@ -22,6 +22,7 @@ export function OverviewPage({
   onEditTxn,
   onOpenAccount,
   onNavigate,
+  onViewIncome,
   onFilterCategory,
 }: {
   ws: WorkspaceState;
@@ -32,6 +33,7 @@ export function OverviewPage({
   onEditTxn: (t: Txn) => void;
   onOpenAccount: (a: Account) => void;
   onNavigate: (page: 'activity' | 'calendar' | 'insights' | 'wealth') => void;
+  onViewIncome: () => void;
   onFilterCategory: (category: string) => void;
 }) {
   const cur = ws.currency;
@@ -211,7 +213,7 @@ export function OverviewPage({
 
         <div
           className="panel overview-kpi-card"
-          onClick={() => onNavigate('activity')}
+          onClick={onViewIncome}
           title="View income in Activity"
         >
           <div className="label">Income · {formatMonthLabel(month)}</div>

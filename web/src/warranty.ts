@@ -1,5 +1,19 @@
-import { deleteDoc, doc, getDoc, setDoc } from 'firebase/firestore';
+import { deleteDoc, doc, getDoc, writeBatch } from 'firebase/firestore';
 import { db } from './firebase';
+
+export const ALLOWED_RECEIPT_MIMES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+]);
+
+export function sanitizeReceiptMime(mime: string | null | undefined, fallback = 'application/octet-stream'): string {
+  const clean = (mime || '').trim().toLowerCase().split(';')[0].trim();
+  if (ALLOWED_RECEIPT_MIMES.has(clean)) return clean;
+  return ALLOWED_RECEIPT_MIMES.has(fallback) ? fallback : 'application/octet-stream';
+}
 
 export interface ReceiptAttachment {
   id: string;
@@ -141,8 +155,12 @@ export function formatBytes(bytes: number): string {
 export function addMonthsIso(baseIso: string, months: number): string {
   const [y, m, d] = baseIso.split('-').map(Number);
   if (!y || !m || !d) return baseIso;
-  const dt = new Date(y, m - 1 + months, d);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  const totalMonths = m - 1 + months;
+  const targetYear = y + Math.floor(totalMonths / 12);
+  const targetMonth = ((totalMonths % 12) + 12) % 12;
+  const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+  const clampedDay = Math.min(d, lastDay);
+  return `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -192,8 +210,9 @@ export async function prepareReceiptFile(file: File): Promise<{ att: ReceiptAtta
       throw new Error(`PDF is too large (${formatBytes(bytes.length)}). Max size is 2.5 MB.`);
     }
     const id = `rcpt_${uuid}.pdf`;
+    const safeName = (file.name.trim() || 'Receipt.pdf').slice(0, 140);
     return {
-      att: { id, name: file.name.slice(0, 140), mimeType: 'application/pdf', sizeBytes: bytes.length },
+      att: { id, name: safeName, mimeType: 'application/pdf', sizeBytes: bytes.length },
       bytes,
     };
   }
@@ -201,31 +220,51 @@ export async function prepareReceiptFile(file: File): Promise<{ att: ReceiptAtta
   // Try decoding & compressing images (JPG, PNG, WebP, and HEIC where supported by the browser).
   try {
     const jpegBytes = await compressImageToJpeg(file);
+    if (jpegBytes.length === 0) throw new Error('That file is empty');
+    if (jpegBytes.length > MAX_PDF_BYTES) {
+      throw new Error(`Image is too large (${formatBytes(jpegBytes.length)}). Max size is 2.5 MB.`);
+    }
     const id = `rcpt_${uuid}.jpg`;
-    const base = file.name.replace(/\.[^.]+$/, '') || 'Receipt';
+    const base = file.name.trim().replace(/\.[^.]+$/, '') || 'Receipt';
     return {
       att: { id, name: `${base.slice(0, 130)}.jpg`, mimeType: 'image/jpeg', sizeBytes: jpegBytes.length },
       bytes: jpegBytes,
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && (err.message.includes('too large') || err.message.includes('is empty'))) {
+      throw err;
+    }
     // Fallback for HEIC on desktop browsers without native HEIC decoding: store original if within limit.
     const raw = new Uint8Array(await file.arrayBuffer());
     if (raw.length === 0) throw new Error('That file is empty');
     if (raw.length > MAX_PDF_BYTES) {
       throw new Error(`File is too large (${formatBytes(raw.length)}). Max size is 2.5 MB.`);
     }
-    const ext = nameLower.endsWith('.heic') ? 'heic' : nameLower.endsWith('.png') ? 'png' : 'jpg';
-    const mime = file.type || (ext === 'heic' ? 'image/heic' : ext === 'png' ? 'image/png' : 'image/jpeg');
+    const ext = nameLower.endsWith('.heic')
+      ? 'heic'
+      : nameLower.endsWith('.png')
+      ? 'png'
+      : nameLower.endsWith('.webp')
+      ? 'webp'
+      : 'jpg';
+    const guessedMime =
+      ext === 'heic' ? 'image/heic' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : '';
+    const mime = sanitizeReceiptMime(file.type || guessedMime, 'application/octet-stream');
     const id = `rcpt_${uuid}.${ext}`;
+    const safeName = (file.name.trim() || `Receipt.${ext}`).slice(0, 140);
     return {
-      att: { id, name: file.name.slice(0, 140), mimeType: mime, sizeBytes: raw.length },
+      att: { id, name: safeName, mimeType: mime, sizeBytes: raw.length },
       bytes: raw,
     };
   }
 }
 
 function webDeviceId(): string {
-  return localStorage.getItem('kosh.web.deviceId') || 'web:client';
+  try {
+    return (localStorage.getItem('kosh.web.deviceId') || 'web:client').slice(0, 80);
+  } catch {
+    return 'web:client';
+  }
 }
 
 export async function uploadReceiptFile(uid: string, att: ReceiptAttachment, bytes: Uint8Array): Promise<void> {
@@ -236,11 +275,14 @@ export async function uploadReceiptFile(uid: string, att: ReceiptAttachment, byt
   if (chunks.length === 0) chunks.push('');
   if (chunks.length > 6) throw new Error('File exceeds maximum sync size');
 
+  const safeName = (att.name.trim() || att.id || 'receipt').slice(0, 180);
+  const safeMime = sanitizeReceiptMime(att.mimeType, 'application/octet-stream').slice(0, 80);
   const docRef = doc(db, 'users', uid, 'kosh_files', att.id);
-  await setDoc(docRef, {
+  const batch = writeBatch(db);
+  batch.set(docRef, {
     fileId: att.id,
-    name: att.name.slice(0, 180),
-    mimeType: att.mimeType.slice(0, 80),
+    name: safeName,
+    mimeType: safeMime,
     sizeBytes: bytes.length,
     chunkCount: chunks.length,
     data: chunks[0],
@@ -248,11 +290,12 @@ export async function uploadReceiptFile(uid: string, att: ReceiptAttachment, byt
     updatedBy: webDeviceId(),
   });
   for (let i = 1; i < chunks.length; i++) {
-    await setDoc(doc(db, 'users', uid, 'kosh_files', att.id, 'chunks', String(i)), {
+    batch.set(doc(db, 'users', uid, 'kosh_files', att.id, 'chunks', String(i)), {
       index: i,
       data: chunks[i],
     });
   }
+  await batch.commit();
 }
 
 export async function downloadReceiptFile(uid: string, fileId: string): Promise<{ bytes: Uint8Array; mimeType: string; name: string }> {
@@ -261,28 +304,40 @@ export async function downloadReceiptFile(uid: string, fileId: string): Promise<
   if (!snap.exists()) throw new Error('Receipt file not found in cloud yet');
   const data = snap.data();
   const chunkCount = Math.max(1, Math.min(6, Number(data.chunkCount || 1)));
+  const expectedSize = Number(data.sizeBytes);
   const parts: Uint8Array[] = [];
   if (typeof data.data === 'string' && data.data.length > 0) {
     parts.push(base64ToBytes(data.data));
+  } else if (expectedSize > 0 || chunkCount > 1) {
+    throw new Error('Receipt file is incomplete in cloud (missing chunk 1)');
   }
   for (let i = 1; i < chunkCount; i++) {
     const cSnap = await getDoc(doc(db, 'users', uid, 'kosh_files', fileId, 'chunks', String(i)));
     const cData = cSnap.data();
-    if (cSnap.exists() && typeof cData?.data === 'string' && cData.data.length > 0) {
-      parts.push(base64ToBytes(cData.data));
+    if (!cSnap.exists() || typeof cData?.data !== 'string' || cData.data.length === 0) {
+      throw new Error(`Receipt file is incomplete in cloud (missing chunk ${i + 1} of ${chunkCount})`);
     }
+    parts.push(base64ToBytes(cData.data));
   }
   const total = parts.reduce((s, p) => s + p.length, 0);
+  if (Number.isFinite(expectedSize) && expectedSize >= 0 && total !== expectedSize) {
+    throw new Error(`Receipt file is corrupted (expected ${expectedSize} B, got ${total} B)`);
+  }
   const out = new Uint8Array(total);
   let offset = 0;
   for (const p of parts) {
     out.set(p, offset);
     offset += p.length;
   }
+  const rawMime = typeof data.mimeType === 'string' && data.mimeType.trim()
+    ? data.mimeType
+    : fileId.toLowerCase().endsWith('.pdf')
+    ? 'application/pdf'
+    : 'image/jpeg';
   return {
     bytes: out,
-    mimeType: String(data.mimeType || (fileId.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg')),
-    name: String(data.name || fileId),
+    mimeType: sanitizeReceiptMime(rawMime, 'application/octet-stream'),
+    name: (String(data.name || fileId).trim() || fileId).slice(0, 180),
   };
 }
 

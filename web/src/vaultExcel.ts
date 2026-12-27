@@ -20,6 +20,7 @@ interface SheetTable {
 // ------------------------------------------------------------------ Column Headers (export)
 
 const BANK_HEADERS = [
+  'Title',
   'Bank name',
   'Account no.',
   'IFSC Code',
@@ -35,6 +36,7 @@ const BANK_HEADERS = [
   'Transaction Password',
   'UPI PIN',
   'ATM PIN',
+  'RM Contact',
   'Tags',
   'Note',
   'Custom Fields',
@@ -152,14 +154,15 @@ export function exportVaultXlsx(items: VaultItem[]): Uint8Array {
       buildSheetXml(
         BANK_HEADERS,
         byType.BANK.map((item) => [
-          item.fields.bankName || item.title,
+          item.title,
+          item.fields.bankName || '',
           item.fields.accountNumber || '',
           item.fields.ifsc || '',
           item.fields.branch || '',
           item.fields.customerId || '',
           item.fields.netbankingPassword || '',
           item.fields.micr || '',
-          item.fields.branchPhone || item.fields.rmContact || '',
+          item.fields.branchPhone || '',
           item.fields.branchCode || '',
           item.fields.accountHolder || '',
           item.fields.accountType || '',
@@ -167,6 +170,7 @@ export function exportVaultXlsx(items: VaultItem[]): Uint8Array {
           item.fields.transactionPassword || '',
           item.fields.upiPin || '',
           item.fields.atmPin || '',
+          item.fields.rmContact || '',
           item.tags.join(', '),
           item.notes || '',
           encodeCustomFields(item.customFields),
@@ -453,7 +457,9 @@ function parseRow(
     }
 
     if (type === 'BANK') {
-      if (['bankname', 'bank', 'title', 'name'].includes(hNorm)) {
+      if (['title', 'name', 'accounttitle'].includes(hNorm)) {
+        if (!title) title = rawVal;
+      } else if (['bankname', 'bank'].includes(hNorm)) {
         if (!title) title = rawVal;
         putField('bankName', hRaw, rawVal, false);
       } else if (BANK_ACCT_KEYS.has(hNorm)) {
@@ -815,20 +821,32 @@ async function unzipEntries(bytes: Uint8Array): Promise<Map<string, Uint8Array>>
   return map;
 }
 
+const MAX_INFLATE_BYTES = 25 * 1024 * 1024;
+
 async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
   const copy = new Uint8Array(data.byteLength);
   copy.set(data);
-  void writer.write(copy).then(() => writer.close());
+  const writePromise = writer.write(copy).then(() => writer.close());
   const reader = ds.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_INFLATE_BYTES) {
+        await reader.cancel('Decompressed entry exceeds 25 MB limit').catch(() => {});
+        throw new Error('Excel file is too large to import (exceeds 25 MB decompressed limit).');
+      }
+      chunks.push(value);
+    }
+    await writePromise;
+  } catch (err) {
+    await writePromise.catch(() => {});
+    throw err;
   }
   const out = new Uint8Array(total);
   let pos = 0;

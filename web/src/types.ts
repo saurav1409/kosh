@@ -147,7 +147,14 @@ export function formatMoney(v: number, cur: CurrencySpec, hidden = false): strin
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(abs);
-  return `${v < -0.004 ? '−' : ''}${cur.symbol}${formatted}`;
+  return `${v < -0.005 ? '−' : ''}${cur.symbol}${formatted}`;
+}
+
+/** Escapes a CSV cell and neutralizes spreadsheet formula injection (CWE-1236). */
+export function csvSafeCell(v: unknown): string {
+  let s = v == null ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
 }
 
 /** Compact amounts (₹1.08Cr, ₹1.80K, ₹512.00), also always with two decimals. */
@@ -166,7 +173,7 @@ export function formatShort(v: number, cur: CurrencySpec, hidden = false): strin
     else if (a >= 1e3) body = `${(a / 1e3).toFixed(2)}K`;
     else body = a.toFixed(2);
   }
-  return `${v < -0.004 ? '−' : ''}${cur.symbol}${body}`;
+  return `${v < -0.005 ? '−' : ''}${cur.symbol}${body}`;
 }
 
 export function monthKeyOf(ts: number): string {
@@ -196,9 +203,16 @@ export interface RedeemedHolding {
 }
 
 export function deriveWorkspace(ws: WorkspaceState) {
+  const seenTxnKeys = new Set<string>();
   const allTxns = Object.values(ws.txnsByMonth)
     .flat()
-    .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
+    .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)
+    .filter((t) => {
+      const key = t.syncId ? `s:${t.syncId}` : `i:${t.id}`;
+      if (seenTxnKeys.has(key)) return false;
+      seenTxnKeys.add(key);
+      return true;
+    });
 
   const balances = new Map<number, number>();
   for (const a of ws.meta.accounts) balances.set(a.id, a.openingBalance || 0);
