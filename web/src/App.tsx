@@ -111,6 +111,7 @@ export default function App() {
   const [editingTxn, setEditingTxn] = useState<Txn | { newDate?: string } | null>(null);
   const [editingAccount, setEditingAccount] = useState<Account | 'new' | null>(null);
   const [editingHolding, setEditingHolding] = useState<Holding | 'new' | null>(null);
+  const [redeemingHolding, setRedeemingHolding] = useState<Holding | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -401,6 +402,7 @@ export default function App() {
             onAddAccount={() => setEditingAccount('new')}
             onEditHolding={(h) => setEditingHolding(h)}
             onAddHolding={() => setEditingHolding('new')}
+            onRedeemHolding={(h) => setRedeemingHolding(h)}
             onSaveHoldingsBulk={async (updatedMap) => {
               const deltas = deriveWorkspace(ws).holdingDeltas;
               const nextHoldings = ws.meta.holdings.map((h) => {
@@ -586,6 +588,15 @@ export default function App() {
           ws={ws}
           initial={editingHolding === 'new' ? null : editingHolding}
           onClose={() => setEditingHolding(null)}
+          onRedeem={
+            editingHolding !== 'new' && !HOLDING_KINDS[editingHolding.kind]?.liability && editingHolding.currentValue > 0
+              ? () => {
+                  const target = editingHolding;
+                  setEditingHolding(null);
+                  setRedeemingHolding(target);
+                }
+              : undefined
+          }
           onSave={async (holding) => {
             const exists = ws.meta.holdings.some((h) => h.id === holding.id);
             const nextHoldings = exists
@@ -600,6 +611,21 @@ export default function App() {
             await saveWorkspaceMeta(user.uid, ws.currency, { ...ws.meta, holdings: list });
             setEditingHolding(null);
             showToast('Investment removed & synced');
+          }}
+        />
+      )}
+
+      {ws && redeemingHolding && (
+        <RedeemHoldingModal
+          ws={ws}
+          holding={redeemingHolding}
+          onClose={() => setRedeemingHolding(null)}
+          onRedeem={async (txn, accName) => {
+            const mKey = monthKeyOf(txn.timestamp);
+            const curList = (ws.txnsByMonth[mKey] || []).filter((x) => !sameTxn(x, txn));
+            await saveMonthTxns(user.uid, ws.currency.code, mKey, [txn, ...curList]);
+            setRedeemingHolding(null);
+            showToast(`Redeemed to ${accName} & synced to phone`);
           }}
         />
       )}
@@ -775,6 +801,7 @@ function WorkspaceView({
   onAddAccount,
   onEditHolding,
   onAddHolding,
+  onRedeemHolding,
   onSaveHoldingsBulk,
   onSaveCategory,
   onDeleteCategory,
@@ -804,6 +831,7 @@ function WorkspaceView({
   onAddAccount: () => void;
   onEditHolding: (h: Holding) => void;
   onAddHolding: () => void;
+  onRedeemHolding: (h: Holding) => void;
   onSaveHoldingsBulk: (updated: Record<number, Holding>) => Promise<void>;
   onSaveCategory: (cat: Category, prevName: string | null) => Promise<void>;
   onDeleteCategory: (cat: Category) => Promise<void>;
@@ -1245,6 +1273,7 @@ function WorkspaceView({
                 {sortTh('currentValue', 'Current Value', true)}
                 {sortTh('rate', 'Rate', true)}
                 {sortTh('maturityDate', 'Maturity')}
+                {!quickEdit && <th style={{ textAlign: 'right' }}>Action</th>}
               </tr>
             </thead>
             <tbody>
@@ -1268,6 +1297,23 @@ function WorkspaceView({
                         {h.rate ? `${h.rate}%` : '—'}
                       </td>
                       <td className="dim">{h.maturityDate || '—'}</td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        {h.currentValue > 0 ? (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ padding: '4px 10px', fontSize: 12 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRedeemHolding(h);
+                            }}
+                          >
+                            Redeem
+                          </button>
+                        ) : (
+                          <span className="dim" style={{ fontSize: 12 }}>Redeemed</span>
+                        )}
+                      </td>
                     </tr>
                   );
                 }
@@ -1352,7 +1398,7 @@ function WorkspaceView({
               })}
               {investments.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="dim">
+                  <td colSpan={quickEdit ? 8 : 9} className="dim">
                     No investments recorded yet.
                   </td>
                 </tr>
@@ -1497,8 +1543,21 @@ function TxnModal({
   const [category, setCategory] = useState(
     initial?.category || ws.meta.categories.find((c) => !c.income)?.name || 'Other',
   );
-  const [accountId, setAccountId] = useState<number | ''>(initial?.accountId ?? ws.meta.accounts[0]?.id ?? '');
+  const [accountId, setAccountId] = useState<number | ''>(
+    initial?.holdingId != null
+      ? initial.accountId ?? initial.toAccountId ?? ws.meta.accounts[0]?.id ?? ''
+      : initial?.accountId ?? ws.meta.accounts[0]?.id ?? '',
+  );
   const [toAccountId, setToAccountId] = useState<number | ''>(initial?.toAccountId ?? '');
+  const [transferLink, setTransferLink] = useState<'ACCOUNT' | 'HOLDING'>(
+    initial?.holdingId != null ? 'HOLDING' : 'ACCOUNT',
+  );
+  const [holdingId, setHoldingId] = useState<number | ''>(
+    initial?.holdingId ?? ws.meta.holdings[0]?.id ?? '',
+  );
+  const [holdingDir, setHoldingDir] = useState<'INVEST' | 'REDEEM'>(
+    initial?.category === 'Investment Redemption' ? 'REDEEM' : 'INVEST',
+  );
   const [note, setNote] = useState(initial?.note || '');
   const [dateStr, setDateStr] = useState(() => {
     if (!initial && defaultDate) return defaultDate;
@@ -1584,6 +1643,9 @@ function TxnModal({
 
       const [y, m, day] = dateStr.split('-').map(Number);
       const ts = new Date(y, m - 1, day, 12, 0).getTime();
+      const isHoldingTransfer = type === 'TRANSFER' && transferLink === 'HOLDING' && holdingId !== '';
+      const pickedHolding = isHoldingTransfer ? ws.meta.holdings.find((h) => h.id === Number(holdingId)) : undefined;
+      const isLoanHolding = Boolean(pickedHolding && HOLDING_KINDS[pickedHolding.kind]?.liability);
       const txn: Txn = {
         ...(initial || {
           id: Date.now(),
@@ -1593,10 +1655,45 @@ function TxnModal({
         }),
         amount: val,
         type,
-        category: type === 'TRANSFER' ? initial?.category || 'Transfer' : category,
-        accountId: accountId === '' ? null : Number(accountId),
-        toAccountId: type === 'TRANSFER' && toAccountId !== '' ? Number(toAccountId) : null,
-        note: note.trim(),
+        category: isHoldingTransfer
+          ? holdingDir === 'REDEEM'
+            ? 'Investment Redemption'
+            : isLoanHolding
+            ? 'Loan EMI'
+            : 'Investment'
+          : type === 'TRANSFER'
+          ? initial?.holdingId != null
+            ? 'Transfer'
+            : initial?.category || 'Transfer'
+          : category,
+        accountId: isHoldingTransfer
+          ? holdingDir === 'INVEST'
+            ? accountId === ''
+              ? null
+              : Number(accountId)
+            : null
+          : accountId === ''
+          ? null
+          : Number(accountId),
+        toAccountId: isHoldingTransfer
+          ? holdingDir === 'REDEEM'
+            ? accountId === ''
+              ? null
+              : Number(accountId)
+            : null
+          : type === 'TRANSFER' && toAccountId !== ''
+          ? Number(toAccountId)
+          : null,
+        holdingId: isHoldingTransfer ? Number(holdingId) : null,
+        note:
+          note.trim() ||
+          (isHoldingTransfer && pickedHolding
+            ? holdingDir === 'REDEEM'
+              ? `Redeemed ${pickedHolding.name}`
+              : isLoanHolding
+              ? `${pickedHolding.name} EMI`
+              : `Invested in ${pickedHolding.name}`
+            : ''),
         timestamp: ts,
         warranty: serializeWarranty(warranty),
       };
@@ -1657,9 +1754,72 @@ function TxnModal({
           </div>
         )}
 
+        {type === 'TRANSFER' && ws.meta.holdings.length > 0 && (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`chip ${transferLink === 'ACCOUNT' ? 'active' : ''}`}
+              onClick={() => setTransferLink('ACCOUNT')}
+            >
+              Between accounts
+            </button>
+            <button
+              type="button"
+              className={`chip ${transferLink === 'HOLDING' ? 'active' : ''}`}
+              onClick={() => setTransferLink('HOLDING')}
+            >
+              📈 Investment / FD
+            </button>
+          </div>
+        )}
+
+        {type === 'TRANSFER' && transferLink === 'HOLDING' && ws.meta.holdings.length > 0 && (
+          <>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className={`chip ${holdingDir === 'REDEEM' ? 'active' : ''}`}
+                onClick={() => setHoldingDir('REDEEM')}
+              >
+                Redeem to account
+              </button>
+              <button
+                type="button"
+                className={`chip ${holdingDir === 'INVEST' ? 'active' : ''}`}
+                onClick={() => setHoldingDir('INVEST')}
+              >
+                Add / Invest
+              </button>
+            </div>
+            <div>
+              <div className="label" style={{ marginBottom: 6 }}>
+                Investment / FD
+              </div>
+              <select
+                className="input"
+                value={holdingId}
+                onChange={(e) => setHoldingId(e.target.value ? Number(e.target.value) : '')}
+                required
+              >
+                {ws.meta.holdings.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {HOLDING_KINDS[h.kind]?.emoji} {h.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        )}
+
         <div>
           <div className="label" style={{ marginBottom: 6 }}>
-            {type === 'TRANSFER' ? 'From account' : 'Account'}
+            {type === 'TRANSFER'
+              ? transferLink === 'HOLDING'
+                ? holdingDir === 'REDEEM'
+                  ? 'Credit to account'
+                  : 'Debit from account'
+                : 'From account'
+              : 'Account'}
           </div>
           <select className="input" value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}>
             <option value="">No account</option>
@@ -1671,7 +1831,7 @@ function TxnModal({
           </select>
         </div>
 
-        {type === 'TRANSFER' && (
+        {type === 'TRANSFER' && transferLink === 'ACCOUNT' && (
           <div>
             <div className="label" style={{ marginBottom: 6 }}>
               To account (optional)
@@ -2243,12 +2403,14 @@ function HoldingModal({
   ws,
   initial,
   onClose,
+  onRedeem,
   onSave,
   onDelete,
 }: {
   ws: WorkspaceState;
   initial: Holding | null;
   onClose: () => void;
+  onRedeem?: () => void;
   onSave: (h: Holding) => Promise<void>;
   onDelete: (h: Holding) => Promise<void>;
 }) {
@@ -2387,10 +2549,15 @@ function HoldingModal({
           <input className="input" placeholder="Any extra details or holder name" value={note} onChange={(e) => setNote(e.target.value)} />
         </div>
 
-        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6, flexWrap: 'wrap' }}>
           {initial && (
             <button type="button" className="btn btn-danger" style={{ marginRight: 'auto' }} onClick={() => onDelete(initial)}>
               <Trash2 size={15} /> Delete
+            </button>
+          )}
+          {onRedeem && (
+            <button type="button" className="btn btn-ghost" onClick={onRedeem}>
+              Redeem to account
             </button>
           )}
           <button type="button" className="btn btn-ghost" onClick={onClose}>
@@ -2398,6 +2565,139 @@ function HoldingModal({
           </button>
           <button type="submit" className="btn btn-primary" disabled={saving}>
             {saving ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function RedeemHoldingModal({
+  ws,
+  holding,
+  onClose,
+  onRedeem,
+}: {
+  ws: WorkspaceState;
+  holding: Holding;
+  onClose: () => void;
+  onRedeem: (txn: Txn, accountName: string) => Promise<void>;
+}) {
+  const defaultAccount =
+    ws.meta.accounts.find((a) => a.type === 'BANK')?.id ?? ws.meta.accounts[0]?.id ?? '';
+  const [amount, setAmount] = useState(
+    String(holding.maturityValue && holding.maturityValue > 0 ? holding.maturityValue : holding.currentValue),
+  );
+  const [toAccountId, setToAccountId] = useState<number | ''>(defaultAccount);
+  const [dateStr, setDateStr] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
+  const [note, setNote] = useState(`Redeemed ${holding.name}`);
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = parseFloat(amount);
+    if (!val || val <= 0 || toAccountId === '') return;
+    setSaving(true);
+    const [y, m, day] = dateStr.split('-').map(Number);
+    const ts = new Date(y, m - 1, day, 12, 0).getTime();
+    const accName = ws.meta.accounts.find((a) => a.id === Number(toAccountId))?.name || 'account';
+    const txn: Txn = {
+      id: Date.now(),
+      syncId: crypto.randomUUID(),
+      amount: val,
+      type: 'TRANSFER',
+      category: 'Investment Redemption',
+      accountId: null,
+      toAccountId: Number(toAccountId),
+      holdingId: holding.id,
+      note: note.trim() || `Redeemed ${holding.name}`,
+      timestamp: ts,
+      source: 'MANUAL',
+      reviewed: true,
+    };
+    await onRedeem(txn, accName);
+    setSaving(false);
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Redeem {holding.name}</h3>
+            <div className="dim" style={{ fontSize: 12, marginTop: 2 }}>
+              Current value: {formatMoney(holding.currentValue, ws.currency, false)}
+              {holding.maturityValue ? ` · Maturity: ${formatMoney(holding.maturityValue, ws.currency, false)}` : ''}
+            </div>
+          </div>
+          <button type="button" className="btn btn-ghost" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            Amount credited ({ws.currency.symbol})
+          </div>
+          <input
+            className="input tnum"
+            type="number"
+            step="0.01"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            required
+            autoFocus
+          />
+          <div className="dim" style={{ fontSize: 12, marginTop: 4 }}>
+            Credits the chosen account and reduces this {HOLDING_KINDS[holding.kind]?.label.toLowerCase() || 'investment'} (to ₹0 on full redemption).
+          </div>
+        </div>
+
+        <div>
+          <div className="label" style={{ marginBottom: 6 }}>
+            Credit to account
+          </div>
+          <select
+            className="input"
+            value={toAccountId}
+            onChange={(e) => setToAccountId(e.target.value ? Number(e.target.value) : '')}
+            required
+          >
+            <option value="" disabled>
+              Select an account
+            </option>
+            {ws.meta.accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="grid-2">
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Redemption date
+            </div>
+            <input className="input" type="date" value={dateStr} onChange={(e) => setDateStr(e.target.value)} required />
+          </div>
+          <div>
+            <div className="label" style={{ marginBottom: 6 }}>
+              Note
+            </div>
+            <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Redeemed FD" />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 6 }}>
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={saving || toAccountId === ''}>
+            {saving ? 'Redeeming…' : 'Redeem & credit account'}
           </button>
         </div>
       </form>
