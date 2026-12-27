@@ -634,14 +634,19 @@ export default function App() {
         <div
           style={{
             position: 'fixed',
-            bottom: 24,
-            right: 24,
-            background: 'var(--surface-hi)',
-            border: '1px solid var(--accent)',
+            bottom: 28,
+            right: 28,
+            background: 'var(--surface-solid)',
+            backdropFilter: 'blur(24px) saturate(180%)',
+            WebkitBackdropFilter: 'blur(24px) saturate(180%)',
+            border: '1px solid var(--line-strong)',
+            boxShadow: 'var(--shadow-modal)',
             color: 'var(--text)',
-            padding: '12px 18px',
-            borderRadius: 14,
+            padding: '12px 20px',
+            borderRadius: 999,
+            fontSize: 13.5,
             fontWeight: 500,
+            letterSpacing: '-0.01em',
             zIndex: 60,
           }}
         >
@@ -2147,6 +2152,63 @@ function TxnModal({
                 onChange={(e) => setWarranty((w) => ({ ...w, notes: e.target.value }))}
               />
             </div>
+          </div>
+        )}
+
+        {(initial?.rawText || initial?.altText) && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="label">
+                {initial.source === 'SMS' ? 'Original SMS' : 'Original alert'}
+              </div>
+              <button
+                type="button"
+                className="filter-link"
+                onClick={() => {
+                  const full = [initial.rawText, initial.altText].filter(Boolean).join('\n\n');
+                  void navigator.clipboard.writeText(full);
+                }}
+              >
+                Copy message
+              </button>
+            </div>
+            {initial.rawText && (
+              <div
+                style={{
+                  background: 'var(--surface-hi)',
+                  border: '1px solid var(--line)',
+                  borderRadius: 12,
+                  padding: '10px 12px',
+                  fontSize: 12.5,
+                  lineHeight: 1.5,
+                  color: 'var(--dim)',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  userSelect: 'text',
+                }}
+              >
+                {initial.rawText}
+              </div>
+            )}
+            {initial.altText && (
+              <div
+                style={{
+                  background: 'var(--surface-hi)',
+                  border: '1px solid var(--line)',
+                  borderRadius: 12,
+                  padding: '10px 12px',
+                  fontSize: 12.5,
+                  lineHeight: 1.5,
+                  color: 'var(--dim)',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  userSelect: 'text',
+                }}
+              >
+                <div className="label" style={{ marginBottom: 4, fontSize: 10 }}>Second alert</div>
+                {initial.altText}
+              </div>
+            )}
           </div>
         )}
 

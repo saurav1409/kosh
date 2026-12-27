@@ -138,7 +138,7 @@ fun ReviewScreen(
                         if (!t.rawText.isNullOrBlank()) {
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                t.rawText, color = K.dim, style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = TextOverflow.Ellipsis,
+                                t.rawText, color = K.dim, style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(K.surfaceHi).padding(12.dp),
                             )
                         }

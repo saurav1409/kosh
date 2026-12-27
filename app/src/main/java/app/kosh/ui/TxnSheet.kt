@@ -584,12 +584,34 @@ fun TxnSheet(
             }
         }
 
-        if (!initial?.rawText.isNullOrBlank()) {
-            Label("Original alert")
-            Text(
-                initial!!.rawText!!, color = K.dim, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(K.surfaceHi).padding(12.dp),
-            )
+        if (!initial?.rawText.isNullOrBlank() || !initial?.altText.isNullOrBlank()) {
+            val clipCtx = LocalContext.current
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Label(if (initial?.source == app.kosh.data.Source.SMS) "Original SMS" else "Original alert", Modifier.weight(1f))
+                Text(
+                    "Copy",
+                    color = K.accent,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.clickable {
+                        val full = listOfNotNull(initial?.rawText?.takeIf { it.isNotBlank() }, initial?.altText?.takeIf { it.isNotBlank() }).joinToString("\n\n")
+                        val cm = clipCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Original SMS", full))
+                    },
+                )
+            }
+            if (!initial?.rawText.isNullOrBlank()) {
+                Text(
+                    initial!!.rawText!!, color = K.dim, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(K.surfaceHi).padding(12.dp),
+                )
+            }
+            if (!initial?.altText.isNullOrBlank()) {
+                Label("Second alert")
+                Text(
+                    initial!!.altText!!, color = K.dim, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(K.surfaceHi).padding(12.dp),
+                )
+            }
         }
     }
 

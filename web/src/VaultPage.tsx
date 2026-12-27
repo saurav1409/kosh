@@ -706,7 +706,7 @@ function VaultDetailView({
             <span style={{ fontWeight: 700, fontSize: 16 }}>
               {item.fields.bankName || item.title}
             </span>
-            <span style={{ fontSize: 12, fontWeight: 700, color: '#c8f169', letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#2997ff', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
               {[item.fields.network, item.fields.cardCategory].filter(Boolean).join(' · ') || 'CARD'}
             </span>
           </div>
